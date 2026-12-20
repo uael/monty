@@ -40,6 +40,7 @@ pub(crate) use crate::{
 };
 
 mod free_list;
+mod addresses;
 mod handles;
 mod stable_heap;
 
@@ -1014,6 +1015,9 @@ pub(crate) struct Heap {
     /// ... was never awaited". Each function at most once, so a loop that drops coroutines grows it
     /// no further. A dump keeps none of it.
     unawaited: Vec<FunctionId>,
+    /// Whether a repr writes the address of an object, as CPython does: false once the host hides
+    /// them, so a repr shows the same text on any heap. A dump keeps none of it.
+    addresses: bool,
 }
 
 impl serde::Serialize for Heap {
@@ -1070,6 +1074,7 @@ impl<'de> serde::Deserialize<'de> for Heap {
             boundary_index,
             host_type_index,
             handles: fields.handles,
+            addresses: true,
             unawaited: Vec::new(),
         })
     }
@@ -1189,6 +1194,7 @@ impl Heap {
             boundary_index: BTreeMap::new(),
             host_type_index: BTreeMap::new(),
             handles: None,
+            addresses: true,
             unawaited: Vec::new(),
         };
 

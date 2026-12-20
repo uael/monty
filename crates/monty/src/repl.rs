@@ -194,6 +194,15 @@ impl MontyRepl {
         self
     }
 
+    /// The session from now on writes no address in the repr of an object, as `<A object>` for
+    /// `<A object at 0x10>`, so a repr shows the same text whatever the state of its heap: a host
+    /// that runs a program again on another heap, as from a record, gets the same text again. A
+    /// dump keeps none of it, so a host sets it again on a session that it loads.
+    pub fn without_addresses(mut self) -> Self {
+        self.heap.hide_addresses();
+        self
+    }
+
     /// The host holds the handle `id` no more, so the session lets go of the
     /// value it held under it. Whether it held one.
     pub fn release(&mut self, id: &MontyUuid) -> bool {

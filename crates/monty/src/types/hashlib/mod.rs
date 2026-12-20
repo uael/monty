@@ -459,8 +459,8 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, HashObject> {
         let algorithm = self.get(vm.heap).algorithm;
         let address = self.py_identity().encoded();
         match algorithm.py_type() {
-            Type::Blake2b | Type::Blake2s => write!(f, "<{} object at 0x{address:x}>", algorithm.py_type())?,
-            py_type => write!(f, "<{} {py_type} object @ 0x{address:x}>", algorithm.name())?,
+            Type::Blake2b | Type::Blake2s => write!(f, "<{} object{}>", algorithm.py_type(), vm.heap.at(address))?,
+            py_type => write!(f, "<{} {py_type} object{}>", algorithm.name(), vm.heap.at_with(" @ ", address))?,
         }
         Ok(())
     }

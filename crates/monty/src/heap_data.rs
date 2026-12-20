@@ -596,7 +596,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Closure> {
 
     fn py_repr_fmt(&self, f: &mut impl Write, vm: &mut VM<'h>, _: &mut LazyHeapSet) -> RunResult<()> {
         let func_id = self.get(vm.heap).func_id;
-        Ok(vm.interns.get_function(func_id).py_repr_fmt(f, vm.interns, 0)?)
+        Ok(vm.interns.get_function(func_id).py_repr_fmt(f, vm.interns, " at 0x0")?)
     }
 
     fn py_call(&mut self, args: ArgValues, vm: &mut VM<'h>) -> RunResult<CallResult> {
@@ -650,7 +650,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FunctionDefaults> {
 
     fn py_repr_fmt(&self, f: &mut impl Write, vm: &mut VM<'h>, _: &mut LazyHeapSet) -> RunResult<()> {
         let func_id = self.get(vm.heap).func_id;
-        Ok(vm.interns.get_function(func_id).py_repr_fmt(f, vm.interns, 0)?)
+        Ok(vm.interns.get_function(func_id).py_repr_fmt(f, vm.interns, " at 0x0")?)
     }
 
     fn py_call(&mut self, args: ArgValues, vm: &mut VM<'h>) -> RunResult<CallResult> {

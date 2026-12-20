@@ -55,11 +55,11 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, EventLoop> {
         Ok(true)
     }
 
-    fn py_repr_fmt(&self, f: &mut impl Write, _vm: &mut VM<'h>, _heap_ids: &mut LazyHeapSet) -> RunResult<()> {
+    fn py_repr_fmt(&self, f: &mut impl Write, vm: &mut VM<'h>, _heap_ids: &mut LazyHeapSet) -> RunResult<()> {
         Ok(write!(
             f,
-            "<EventLoop running=True at 0x{:x}>",
-            self.py_identity().encoded()
+            "<EventLoop running=True{}>",
+            vm.heap.at(self.py_identity().encoded())
         )?)
     }
 

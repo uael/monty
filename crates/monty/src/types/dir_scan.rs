@@ -238,9 +238,9 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, DirScan> {
             DirScan::Scandir(_) => self.py_default_repr_fmt(f, vm),
             DirScan::Walk(walk) => Ok(write!(
                 f,
-                "<generator object {} at 0x{:x}>",
+                "<generator object {}{}>",
                 walk.qualname(),
-                Identity::from_heap_id(self.id()).encoded()
+                vm.heap.at(Identity::from_heap_id(self.id()).encoded())
             )?),
         }
     }

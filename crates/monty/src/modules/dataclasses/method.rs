@@ -278,8 +278,8 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, DataclassMethod> {
         let qualname = self.get(vm.heap).qualname();
         Ok(write!(
             f,
-            "<function '{qualname}' at 0x{:x}>",
-            self.py_identity().encoded()
+            "<function '{qualname}'{}>",
+            vm.heap.at(self.py_identity().encoded())
         )?)
     }
 

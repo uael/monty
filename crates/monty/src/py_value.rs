@@ -278,14 +278,14 @@ impl<'h> PyValue<'h> {
             Self::ModuleFunction(function) => {
                 let py_id = self.py_identity().into_value(vm.heap);
                 defer_drop!(py_id, vm);
-                Ok(function.py_repr_fmt(f, PythonIdDisplay::new(py_id, vm.heap))?)
+                Ok(function.py_repr_fmt(f, vm.heap.at(PythonIdDisplay::new(py_id, vm.heap)))?)
             }
             Self::DefFunction(id) => {
                 let py_id = self.py_identity().into_value(vm.heap);
                 defer_drop!(py_id, vm);
                 Ok(vm.interns
                     .get_function(*id)
-                    .py_repr_fmt(f, vm.interns, PythonIdDisplay::new(py_id, vm.heap))?)
+                    .py_repr_fmt(f, vm.interns, vm.heap.at(PythonIdDisplay::new(py_id, vm.heap)))?)
             }
             Self::Marker(value) => Ok(value.py_repr_fmt(f)?),
             Self::Property(value) => Ok(write!(f, "<property {value:?}>")?),

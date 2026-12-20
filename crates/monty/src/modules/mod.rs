@@ -357,7 +357,7 @@ impl ModuleFunctions {
     }
 
     /// Writes the Python repr() string for this function to a formatter.
-    pub fn py_repr_fmt<W: Write>(self, f: &mut W, py_id: impl fmt::LowerHex) -> fmt::Result {
-        write!(f, "<function {self} at 0x{py_id:x}>")
+    pub fn py_repr_fmt<W: Write>(self, f: &mut W, at: impl fmt::Display) -> fmt::Result {
+        write!(f, "<function {self}{at}>")
     }
 }

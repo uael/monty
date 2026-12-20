@@ -214,8 +214,8 @@ pub(crate) trait PyTrait<'h>: PyObjectIdentity {
         let type_name = self.py_type_name(vm);
         Ok(write!(
             f,
-            "<{type_name} object at 0x{:x}>",
-            self.py_identity().encoded()
+            "<{type_name} object{}>",
+            vm.heap.at(self.py_identity().encoded())
         )?)
     }
 

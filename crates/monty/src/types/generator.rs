@@ -294,8 +294,8 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Generator> {
         let name = vm.interns.get_str(name);
         Ok(write!(
             f,
-            "<{kind} object {name} at 0x{:x}>",
-            self.py_identity().encoded()
+            "<{kind} object {name}{}>",
+            vm.heap.at(self.py_identity().encoded())
         )?)
     }
 

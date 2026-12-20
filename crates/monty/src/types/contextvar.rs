@@ -130,7 +130,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, ContextVar> {
             f.write_str(" default=")?;
             default.py_repr_fmt(f, vm, heap_ids)?;
         }
-        Ok(write!(f, " at 0x{:x}>", self.py_identity().encoded())?)
+        Ok(write!(f, "{}>", vm.heap.at(self.py_identity().encoded()))?)
     }
 
     fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
@@ -294,7 +294,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, ContextVarToken> {
         defer_drop!(var, vm);
         f.write_str(if used { "<Token used var=" } else { "<Token var=" })?;
         var.py_repr_fmt(f, vm, heap_ids)?;
-        Ok(write!(f, " at 0x{:x}>", self.py_identity().encoded())?)
+        Ok(write!(f, "{}>", vm.heap.at(self.py_identity().encoded()))?)
     }
 
     fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {

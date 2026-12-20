@@ -404,11 +404,11 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, LruCache> {
         Ok(Some(identity_hash(self.id())))
     }
 
-    fn py_repr_fmt(&self, f: &mut impl Write, _: &mut VM<'h>, _: &mut LazyHeapSet) -> RunResult<()> {
+    fn py_repr_fmt(&self, f: &mut impl Write, vm: &mut VM<'h>, _: &mut LazyHeapSet) -> RunResult<()> {
         Ok(write!(
             f,
-            "<functools._lru_cache_wrapper object at 0x{:x}>",
-            self.id().index()
+            "<functools._lru_cache_wrapper object{}>",
+            vm.heap.at(self.id().index())
         )?)
     }
 
