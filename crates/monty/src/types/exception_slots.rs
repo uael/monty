@@ -271,6 +271,11 @@ pub(crate) fn positional_tuple(args: &ArgValues, heap: &HeapReader<'_>) -> Value
 pub(crate) fn exception_message(id: HeapId, vm: &mut VM<'_>) -> RunResult<String> {
     let args = exception_args(id, vm);
     defer_drop!(args, vm);
+    args_message(args, vm)
+}
+
+/// The message of an exception with this tuple of `args`, as [`exception_message`] says.
+pub(crate) fn args_message(args: &Value, vm: &mut VM<'_>) -> RunResult<String> {
     let only = match args.get_as::<Tuple>(vm.heap).map(Tuple::as_slice) {
         Some([]) | None => return Ok(String::new()),
         Some([only]) => Some(only.clone_with_heap(vm.heap)),

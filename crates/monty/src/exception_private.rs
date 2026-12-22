@@ -15,17 +15,18 @@ use crate::{
     bytecode::{CallResult, VM},
     defer_drop,
     fstring::{FormatError, ascii_escape},
-    heap::{ContainsHeap, DropWithContext, Heap, HeapId, HeapRead},
+    heap::{ContainsHeap, DropWithContext, Heap, HeapData, HeapId, HeapRead},
     intern::{Interns, StaticStrings, StringId},
     modules::pydantic,
     parse::CodeRange,
-    py_value::PyValue,
     source_map::{SourceMap, StackFrameExt},
     string_builder::StringBuilder,
     types::{
         LazyHeapSet, PyTrait, Tuple, Type, TypeRef,
+        exception_slots::args_message,
         long_int::INT_MAX_STR_DIGITS,
         str::{PyStr, StringRepr, string_repr_fmt},
+        tuple::TupleVec,
     },
     value::Value,
 };
@@ -3166,58 +3167,48 @@ pub(crate) fn exc_new(ty: Type, vm: &mut VM<'_>, args: ArgValues) -> RunResult<V
 
 impl ExcTypeExt for ExcType {
     /// Allocates an exception for constructors like `ValueError('message')`.
-    /// Supports zero or one string argument, plus pydantic's `PydanticUserError`
-    /// signatures.
+    ///
+    /// No argument and one string are the common cases, which the message alone holds.
+    /// Any other arguments stay as the tuple they came in, which `args`, `str()` and
+    /// `repr()` read, beside the message that a traceback prints. `StopIteration` keeps
+    /// a lone argument as its `value`, and pydantic's errors have their own signatures.
     fn call(self, vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
-        if self == Self::StopIteration {
-            return stop_iteration_call(vm, args);
-        }
         if matches!(self, Self::PydanticUserError | Self::PydanticSchemaGenerationError) {
             let exc = pydantic::errors::new_user_error(self, args, vm)?;
             return Ok(ExceptionValue::allocate(exc, vm.heap));
         }
+        let args = match args {
+            ArgValues::One(value) if self == Self::StopIteration => return Ok(stop_iteration_call(vm, value)),
+            args => args,
+        };
+        let name: &'static str = self.into();
+        let positional: TupleVec = args.into_pos_only(name, vm.heap)?.collect();
+        let args = Tuple::allocate(positional, vm.heap);
         defer_drop!(args, vm);
-        let exc = match args {
-            ArgValues::Empty => Ok(SimpleException::new_none(self)),
-            ArgValues::One(value) => match value.py_value(vm) {
-                PyValue::Str(string) => Ok(SimpleException::new_msg(self, string.as_str(vm))),
-                _ => Err(RunError::internal(
-                    "exceptions can only be called with zero or one string argument",
-                )),
-            },
-            _ => Err(RunError::internal(
-                "exceptions can only be called with zero or one string argument",
-            )),
-        }?;
+        let exc = match args.get_as::<Tuple>(vm.heap).map(Tuple::as_slice) {
+            Some([]) | None => SimpleException::new_none(self),
+            Some([only]) if let Some(message) = only.as_str(vm) => SimpleException::new_msg(self, message),
+            Some(_) => {
+                let mut exc = SimpleException::new_msg(self, args_message(args, vm)?);
+                exc.chain.get_or_insert_default().args = args.clone_with_heap(vm.heap).into_ref_id();
+                exc
+            }
+        };
         Ok(ExceptionValue::allocate(exc, vm.heap))
     }
 }
 
-/// `StopIteration(value)` keeps any one argument as its `value`, the way a
+/// `StopIteration(value)` keeps its one argument as its `value`, the way a
 /// generator's `return value` does; a string also becomes the message.
-fn stop_iteration_call(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
-    let value = match args {
-        ArgValues::Empty => None,
-        ArgValues::One(value) => Some(value),
-        args => {
-            args.drop_with(vm);
-            return Err(RunError::internal(
-                "StopIteration can only be called with zero or one argument",
-            ));
-        }
-    };
-    let message = match value.as_ref().map(|value| value.py_value(vm)) {
-        Some(PyValue::Str(string)) => Some(string.as_str(vm).to_owned()),
-        _ => None,
-    };
-    let exception = SimpleException::new(ExcType::StopIteration, message);
-    Ok(Value::allocate(
+fn stop_iteration_call(vm: &VM<'_>, value: Value) -> Value {
+    let message = value.as_str(vm).map(str::to_owned);
+    Value::allocate(
         ExceptionValue {
-            exception,
-            value: value.map(Box::new),
+            exception: SimpleException::new(ExcType::StopIteration, message),
+            value: Some(Box::new(value)),
         },
         vm.heap,
-    ))
+    )
 }
 
 /// A heap-resident exception: the exception itself, plus the arbitrary value a
@@ -3246,7 +3237,14 @@ impl ExceptionValue {
     /// A new reference to `StopIteration.value`: the stored value, else the message
     /// of one built from text alone (raised by the host), else `None`.
     pub(crate) fn stop_iteration_value(&self, vm: &VM<'_>) -> Value {
-        match (&self.value, &self.exception.arg) {
+        let first = self
+            .args()
+            .and_then(|args| match vm.heap.get(args) {
+                HeapData::Tuple(args) => args.as_slice().first(),
+                _ => None,
+            })
+            .or(self.value.as_deref());
+        match (first, &self.exception.arg) {
             (Some(value), _) => value.clone_with_heap(vm.heap),
             (None, Some(message)) => Value::from_str(message.as_str(), vm.heap),
             (None, None) => Value::None,
@@ -3313,9 +3311,10 @@ impl Clone for SimpleException {
     }
 }
 
-/// An exception's `__cause__`, `__context__` and `__suppress_context__`.
+/// An exception's `__cause__`, `__context__` and `__suppress_context__`, and its `args`
+/// when they are not one message.
 ///
-/// Both references are owned by the heap-resident exception and released by its
+/// The references are owned by the heap-resident exception and released by its
 /// `py_dec_ref_ids`. Exceptions stay GC leaves, so a cycle through them
 /// (`raise e from e`) is only reclaimed with the session; `__context__` links
 /// that would loop are cut when attached, as CPython cuts them.
@@ -3327,15 +3326,21 @@ pub(crate) struct ExceptionChain {
     context: Option<HeapId>,
     /// Set by `raise ... from`, hiding the context in a chained traceback.
     suppress_context: bool,
+    /// Owned: the tuple of the constructor's arguments, unset when there were none or
+    /// one string, which `SimpleException::arg` holds alone.
+    #[serde(default)]
+    args: Option<HeapId>,
 }
 
 impl<C: ContainsHeap> DropWithContext<C> for ExceptionChain {
     fn drop_with(self, ctx: &mut C) {
-        let Self { cause, context, .. } = self;
-        for id in cause.into_iter().chain(context) {
+        let Self {
+            cause, context, args, ..
+        } = self;
+        for id in [cause, context, args].into_iter().flatten() {
             ctx.dec_ref(id);
         }
-        // drop-lint: ignore drop ExceptionChain -- Both owned IDs were released above.
+        // drop-lint: ignore drop ExceptionChain -- Each owned ID was released above.
     }
 }
 
@@ -3446,11 +3451,16 @@ impl SimpleException {
         mem::replace(&mut self.chain.get_or_insert_default().context, context)
     }
 
-    /// Both owned chain references, for `py_dec_ref_ids`.
+    /// The tuple of arguments, borrowed, when they are not one message.
+    fn args(&self) -> Option<HeapId> {
+        self.chain.as_ref().and_then(|chain| chain.args)
+    }
+
+    /// The owned references, for `py_dec_ref_ids`.
     pub(crate) fn owned_chain_ids(&self) -> impl Iterator<Item = HeapId> {
         self.chain
             .iter()
-            .flat_map(|chain| chain.cause.into_iter().chain(chain.context))
+            .flat_map(|chain| [chain.cause, chain.context, chain.args].into_iter().flatten())
     }
 
     /// Returns the exception formatted as Python would repr it.
@@ -3497,6 +3507,16 @@ impl<'h> HeapRead<'h, ExceptionValue> {
         Type::from(self.get(vm.heap).exc_type).into()
     }
 
+    /// The tuple of the constructor's arguments, owned, when they are not one message:
+    /// the one it was given, or the lone `StopIteration` value.
+    fn held_args(&self, vm: &VM<'h>) -> Option<Value> {
+        let exc = self.get(vm.heap);
+        match &exc.value {
+            Some(value) => Some(Tuple::one(value.clone_with_heap(vm.heap), vm.heap)),
+            None => exc.args().map(|args| chained_value(Some(args), vm)),
+        }
+    }
+
     /// Gets `args`, exception chaining attributes and `StopIteration.value`.
     /// Returns `None` for all other attributes.
     pub fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> Option<CallResult> {
@@ -3506,17 +3526,16 @@ impl<'h> HeapRead<'h, ExceptionValue> {
             Some(StaticStrings::DunderCause) => chained_value(exc.cause(), vm),
             Some(StaticStrings::DunderContext) => chained_value(exc.context(), vm),
             Some(StaticStrings::DunderSuppressContext) => Value::Bool(exc.suppress_context()),
-            Some(StaticStrings::Args) => match &exc.value {
-                Some(value) => Tuple::one(value.clone_with_heap(vm.heap), vm.heap),
-                None => args_tuple(
+            Some(StaticStrings::Args) => self.held_args(vm).unwrap_or_else(|| {
+                args_tuple(
                     match &exc.data {
                         ExcData::Validation(_) => None,
                         ExcData::PydanticUser(data) => Some(data.message.as_str()),
                         _ => exc.arg.as_deref(),
                     },
                     vm,
-                ),
-            },
+                )
+            }),
             Some(StaticStrings::Value) if exc.exc_type == ExcType::StopIteration => exc.stop_iteration_value(vm),
             _ => {
                 return match &exc.data {
@@ -3548,35 +3567,45 @@ impl<'h> HeapRead<'h, ExceptionValue> {
         }
     }
 
-    /// `repr(exc)`, formatting a `StopIteration` value with its own `repr`.
+    /// `repr(exc)`, formatting the arguments with their own `repr`.
     pub(crate) fn py_repr_fmt(&self, f: &mut impl Write, vm: &mut VM<'h>, heap_ids: &mut LazyHeapSet) -> RunResult<()> {
-        let Some(value) = self.stop_value(vm) else {
+        let Some(args) = self.held_args(vm) else {
             return Ok(self.get(vm.heap).exception.py_repr_fmt(f)?);
         };
-        defer_drop!(value, vm);
-        // The value can hold the exception itself, or nest exceptions arbitrarily deep.
+        defer_drop!(args, vm);
+        // An argument can hold the exception itself, or nest exceptions arbitrarily deep.
         let mut guard = vm.recursion_guard()?;
-        f.write_str("StopIteration(")?;
-        value.py_repr_fmt(f, &mut guard, heap_ids)?;
+        let vm = &mut *guard;
+        let name: &'static str = self.get(vm.heap).exc_type.into();
+        write!(f, "{name}(")?;
+        let count = args.get_as::<Tuple>(vm.heap).map_or(0, |args| args.as_slice().len());
+        for index in 0..count {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            let arg =
+                args.get_as::<Tuple>(vm.heap).expect("args is a tuple").as_slice()[index].clone_with_heap(vm.heap);
+            defer_drop!(arg, vm);
+            arg.py_repr_fmt(f, vm, heap_ids)?;
+        }
         Ok(f.write_char(')')?)
     }
 
-    /// `str(exc)`: a `StopIteration` value's own `str`, else the message.
+    /// `str(exc)`, as `BaseException.__str__` makes it of `args`; `KeyError` shows the
+    /// `repr` of a lone key.
     pub(crate) fn py_str(&self, vm: &mut VM<'h>) -> RunResult<Value> {
-        let Some(value) = self.stop_value(vm) else {
+        let Some(args) = self.held_args(vm) else {
             return Ok(Value::from_str(self.get(vm.heap).exception.py_str(), vm.heap));
         };
-        defer_drop!(value, vm);
+        defer_drop!(args, vm);
         let mut guard = vm.recursion_guard()?;
-        value.py_str(&mut guard)
-    }
-
-    /// A new reference to the `StopIteration` value, released before it is formatted.
-    fn stop_value(&self, vm: &VM<'h>) -> Option<Value> {
-        self.get(vm.heap)
-            .value
-            .as_ref()
-            .map(|value| value.clone_with_heap(vm.heap))
+        let vm = &mut *guard;
+        let key = match args.get_as::<Tuple>(vm.heap).map(Tuple::as_slice) {
+            Some([key]) if self.get(vm.heap).exc_type == ExcType::KeyError => key.clone_with_heap(vm.heap),
+            _ => return Ok(Value::from_str(args_message(args, vm)?, vm.heap)),
+        };
+        defer_drop!(key, vm);
+        key.py_repr(vm)
     }
 }
 
@@ -3588,7 +3617,7 @@ fn args_tuple(arg: Option<&str>, vm: &VM<'_>) -> Value {
     }
 }
 
-/// A new reference to a chained exception, or `None`.
+/// A new reference to an object that the exception owns, or `None`.
 fn chained_value(id: Option<HeapId>, vm: &VM<'_>) -> Value {
     match id {
         Some(id) => {

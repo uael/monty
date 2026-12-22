@@ -720,7 +720,7 @@ fn hash_func_id(func_id: FunctionId) -> HashValue {
 
 impl HeapItem for ExceptionValue {
     fn py_dec_ref_ids(&mut self, stack: &mut Vec<HeapId>) {
-        // The chain only holds exceptions; a `StopIteration` value can be anything.
+        // The chain holds exceptions and the tuple of arguments; a `StopIteration` value can be anything.
         stack.extend(self.owned_chain_ids());
         if let Some(value) = &mut self.value {
             value.py_dec_ref_ids(stack);
