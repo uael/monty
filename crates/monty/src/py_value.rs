@@ -26,7 +26,6 @@ use crate::{
     modules::{ModuleFunctions, collections::defaultdict::defaultdict_missing},
     types::{
         BuiltinType, GenericAlias, LazyHeapSet, LiteralGenericAlias, LongInt, Property, PyTrait, Type, Union,
-        allocate_string,
         bytes::PyBytes,
         long_int::{PyInt, arithmetic::float_binary},
         numeric::{round_digits, round_float},
@@ -290,7 +289,25 @@ impl<'h> PyValue<'h> {
             Self::Marker(value) => Ok(value.py_repr_fmt(f)?),
             Self::Property(value) => Ok(write!(f, "<property {value:?}>")?),
             Self::Cell(cell) => Ok(write!(f, "<cell: {} object>", cell.get(vm.heap).0.py_type_name(vm))?),
-            Self::Exception(e) => Ok(e.get(vm.heap).py_repr_fmt(f)?),
+            Self::Exception(e) => {
+                let Some(args) = e.held_args(vm) else {
+                    return Ok(e.get(vm.heap).py_repr_fmt(f)?);
+                };
+                defer_drop!(args, vm);
+                let Ok(mut guard) = vm.recursion_guard() else {
+                    return Ok(f.write_str("...")?);
+                };
+                let vm = &mut *guard;
+                let name: &'static str = e.get(vm.heap).exc_type().into();
+                write!(f, "{name}(")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    arg.py_repr_fmt(f, vm, heap_ids)?;
+                }
+                Ok(f.write_char(')')?)
+            }
             Self::Module(m) => Ok(f.write_str(&m.get(vm.heap).repr(vm.interns))?),
             Self::GatherFuture(gather) => Ok(write!(f, "<gather({})>", gather.get(vm.heap).item_count())?),
             Self::ExternalFuture(fut) => Ok(write!(f, "<coroutine external_future({})>", fut.get(vm.heap).call_id.raw())?),
@@ -539,7 +556,7 @@ impl<'h> PyTrait<'h> for PyValue<'h> {
 
     fn py_str(&self, vm: &mut VM<'h>) -> RunResult<Value> {
         forward_py_value!(self, |value| value.py_str(vm), {
-            Self::Exception(value) => Ok(allocate_string(value.get(vm.heap).py_str(), vm.heap)),
+            Self::Exception(value) => value.py_str(vm),
             _ => self.py_repr(vm),
         })
     }

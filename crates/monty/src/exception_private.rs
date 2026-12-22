@@ -15,10 +15,10 @@ use crate::{
     heap::{DropWithContext, HeapData, HeapId, HeapRead},
     intern::{Interns, StaticStrings, StringId},
     parse::CodeRange,
-    py_value::PyValue,
     source_map::{SourceMap, StackFrameExt},
     types::{
         PyTrait, Type, allocate_tuple,
+        instance::args_message,
         long_int::INT_MAX_STR_DIGITS,
         str::{StringRepr, allocate_string, string_repr_fmt},
     },
@@ -2730,21 +2730,24 @@ pub(crate) trait ExcTypeExt: Sized {
 
 impl ExcTypeExt for ExcType {
     /// Allocates an exception for constructors like `ValueError('message')`.
-    /// Currently supports zero or one string argument.
+    ///
+    /// No argument and one string are the common cases, which the message alone holds.
+    /// Any other arguments stay as the tuple they came in, which `args`, `str()` and
+    /// `repr()` read, beside the message that a traceback prints.
     fn call(self, vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
-        defer_drop!(args, vm);
-        let exc = match args {
-            ArgValues::Empty => Ok(SimpleException::new_none(self)),
-            ArgValues::One(value) => match value.py_value(vm) {
-                PyValue::Str(string) => Ok(SimpleException::new_msg(self, string.as_str(vm))),
-                _ => Err(RunError::internal(
-                    "exceptions can only be called with zero or one string argument",
-                )),
-            },
-            _ => Err(RunError::internal(
-                "exceptions can only be called with zero or one string argument",
-            )),
-        }?;
+        let name: &'static str = self.into();
+        let positional: Vec<Value> = args.into_pos_only(name, vm.heap)?.collect();
+        defer_drop!(positional, vm);
+        let exc = match positional.as_slice() {
+            [] => SimpleException::new_none(self),
+            [only] if only.is_str(vm.heap) => SimpleException::new_msg(self, only.try_to_str(vm)?),
+            many => {
+                let mut exc = SimpleException::new_msg(self, args_message(many, vm)?);
+                let items = many.iter().map(|value| value.clone_with_heap(vm.heap)).collect();
+                exc.chain.get_or_insert_default().args = allocate_tuple(items, vm.heap).into_ref_id();
+                exc
+            }
+        };
         let heap_id = vm.heap.allocate(HeapData::Exception(exc));
         Ok(Value::Ref(heap_id))
     }
@@ -2796,9 +2799,10 @@ impl Clone for SimpleException {
     }
 }
 
-/// An exception's `__cause__`, `__context__` and `__suppress_context__`.
+/// An exception's `__cause__`, `__context__` and `__suppress_context__`, and its `args`
+/// when they are not one message.
 ///
-/// Both references are owned by the heap-resident exception and released by its
+/// The references are owned by the heap-resident exception and released by its
 /// `py_dec_ref_ids`. Exceptions stay GC leaves, so a cycle through them
 /// (`raise e from e`) is only reclaimed with the session; `__context__` links
 /// that would loop are cut when attached, as CPython cuts them.
@@ -2810,6 +2814,10 @@ pub(crate) struct ExceptionChain {
     context: Option<HeapId>,
     /// Set by `raise ... from`, hiding the context in a chained traceback.
     suppress_context: bool,
+    /// Owned: the tuple of the constructor's arguments, unset when there were none or
+    /// one string, which `SimpleException::arg` holds alone.
+    #[serde(default)]
+    args: Option<HeapId>,
 }
 
 impl fmt::Display for SimpleException {
@@ -2930,11 +2938,16 @@ impl SimpleException {
         mem::replace(&mut self.chain.get_or_insert_default().context, context)
     }
 
-    /// Both owned chain references, for `py_dec_ref_ids`.
+    /// The tuple of arguments, borrowed, when they are not one message.
+    fn args(&self) -> Option<HeapId> {
+        self.chain.as_ref().and_then(|chain| chain.args)
+    }
+
+    /// The owned references, for `py_dec_ref_ids`.
     pub(crate) fn owned_chain_ids(&self) -> impl Iterator<Item = HeapId> {
         self.chain
             .iter()
-            .flat_map(|chain| chain.cause.into_iter().chain(chain.context))
+            .flat_map(|chain| [chain.cause, chain.context, chain.args].into_iter().flatten())
     }
 
     /// Returns the exception formatted as Python would repr it.
@@ -2967,8 +2980,39 @@ impl<'h> HeapRead<'h, SimpleException> {
         Type::Exception(self.get(vm.heap).exc_type)
     }
 
-    /// Gets an attribute from this exception: `args` (a tuple of the message, if
-    /// any), `__cause__`, `__context__` and `__suppress_context__`. Returns `None`
+    /// The constructor's arguments, owned, when they are not one message.
+    pub(crate) fn held_args(&self, vm: &VM<'h>) -> Option<Vec<Value>> {
+        match vm.heap.get(self.get(vm.heap).args()?) {
+            HeapData::Tuple(args) => Some(
+                args.as_slice()
+                    .iter()
+                    .map(|value| value.clone_with_heap(vm.heap))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// `str(exc)`, as `BaseException.__str__` makes it of `args`; `KeyError` shows the
+    /// repr of a lone key.
+    pub(crate) fn py_str(&self, vm: &mut VM<'h>) -> RunResult<Value> {
+        let Some(args) = self.held_args(vm) else {
+            return Ok(allocate_string(self.get(vm.heap).py_str(), vm.heap));
+        };
+        defer_drop!(args, vm);
+        let mut guard = vm.recursion_guard()?;
+        let vm = &mut *guard;
+        match args.as_slice() {
+            [key] if self.get(vm.heap).exc_type == ExcType::KeyError => key.py_repr(vm),
+            args => {
+                let message = args_message(args, vm)?;
+                Ok(allocate_string(message, vm.heap))
+            }
+        }
+    }
+
+    /// Gets an attribute from this exception: `args` (a tuple, of the message or of
+    /// what the constructor was given), `__cause__`, `__context__` and `__suppress_context__`. Returns `None`
     /// for all other attributes.
     pub fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> Option<CallResult> {
         // Interned names match by ID; only `args` can also arrive as a dynamic string.
@@ -2978,24 +3022,27 @@ impl<'h> HeapRead<'h, SimpleException> {
             Some(StaticStrings::DunderCause) => chained_value(exc.cause(), vm),
             Some(StaticStrings::DunderContext) => chained_value(exc.context(), vm),
             Some(StaticStrings::DunderSuppressContext) => Value::Bool(exc.suppress_context()),
-            Some(StaticStrings::Args) => args_tuple(exc.arg.as_deref(), vm),
-            None if attr.as_str(vm.interns) == "args" => args_tuple(exc.arg.as_deref(), vm),
+            Some(StaticStrings::Args) => args_tuple(exc, vm),
+            None if attr.as_str(vm.interns) == "args" => args_tuple(exc, vm),
             _ => return None,
         };
         Some(CallResult::Value(value))
     }
 }
 
-/// `exc.args`: a tuple holding the message, or empty.
-fn args_tuple(arg: Option<&str>, vm: &VM<'_>) -> Value {
-    let elements = match arg {
+/// `exc.args`: the tuple the constructor was given, or one holding the message, or empty.
+fn args_tuple(exc: &SimpleException, vm: &VM<'_>) -> Value {
+    if let Some(args) = exc.args() {
+        return chained_value(Some(args), vm);
+    }
+    let elements = match exc.arg.as_deref() {
         Some(arg) => smallvec![allocate_string(arg, vm.heap)],
         None => smallvec![],
     };
     allocate_tuple(elements, vm.heap)
 }
 
-/// A new reference to a chained exception, or `None`.
+/// A new reference to an object that the exception owns, or `None`.
 fn chained_value(id: Option<HeapId>, vm: &VM<'_>) -> Value {
     match id {
         Some(id) => {

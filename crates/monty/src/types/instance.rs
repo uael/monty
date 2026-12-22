@@ -827,7 +827,12 @@ pub(crate) fn instance_str(self_id: HeapId, vm: &mut VM<'_>) -> RunResult<Value>
 pub(crate) fn exception_message(self_id: HeapId, vm: &mut VM<'_>) -> RunResult<String> {
     let args = exception_args(self_id, vm);
     defer_drop!(args, vm);
-    match args.as_slice() {
+    args_message(args, vm)
+}
+
+/// The message of an exception with these `args`, as [`exception_message`] says.
+pub(crate) fn args_message(args: &[Value], vm: &mut VM<'_>) -> RunResult<String> {
+    match args {
         [] => Ok(String::new()),
         [only] => {
             let text = only.py_str(vm)?;

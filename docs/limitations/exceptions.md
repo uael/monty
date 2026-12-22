@@ -41,17 +41,25 @@ in Monty raises — see [asyncio.md](asyncio.md)).
 
 ## Constructor signature
 
-All exception constructors accept **zero or one string argument** only.
-Multi-argument forms used in CPython (e.g. `OSError(errno, strerror, filename)`,
-`UnicodeDecodeError(encoding, obj, start, end, reason)`) are
-not supported; passing more than one argument raises an internal error.
+Every exception constructor takes any positional arguments and keeps them in
+`args`. No class reads them further: `OSError(2, 'no')` stays an `OSError`
+whose `str()` is `(2, 'no')` with no `errno`, and
+`UnicodeDecodeError(encoding, obj, start, end, reason)` has no fields and checks
+none. Keywords raise `TypeError`, where CPython takes a few, such as
+`ImportError(name=...)`.
+
+The message for the traceback and the host is made when the exception is
+constructed, so the `__str__` of a lone argument runs then, which CPython never
+does, and a nest of exceptions past the recursion limit raises `RecursionError`
+there. A host sees that message in place of the arguments. An exception that
+stands inside its own arguments shows there as `...`, one level before CPython.
 
 ## Attributes
 
-- `exc.args` — a tuple with 0 or 1 elements. Always a `tuple`, even when
-    empty.
+- `exc.args` — a tuple of what the constructor was given. An exception that
+    Monty itself raises holds its message alone.
 
-- `str(exc)` — returns the single message string, or `""` if none.
+- `str(exc)` — as `BaseException.__str__` makes it of `args`.
 
 - `KeyError` always carries the missing key's `str()` text rather than the key
     itself, so `str(exc)` and `repr(exc)` quote non-string keys:
@@ -75,7 +83,8 @@ not supported; passing more than one argument raises an internal error.
 - `exc.__cause__`, `exc.__context__` and `exc.__suppress_context__` are read-only: `exc.__cause__ = other` raises
     `AttributeError`, where CPython accepts an exception or `None`.
 
-- An exception rebuilt from a copy loses its chain: one that escapes a nested synchronous call (a `sorted()` key,
+- An exception rebuilt from a copy loses its chain, and holds its message in place of arguments that are not one
+    string: one that escapes a nested synchronous call (a `sorted()` key,
     `json.dumps(default=...)`, a `__repr__`) reaches the outer handler with `__cause__` reset to `None`,
     `__suppress_context__` to `False`, and `__context__` set to the exception the *caller* was handling, if any,
     rather than the one the callee was handling.
