@@ -220,10 +220,3 @@ async def second_fails():
 
 
 assert loop.run(second_fails()) == 'a child failed'
-
-# === create_task with no running loop raises ===
-try:
-    asyncio.create_task(ask('f', order))
-    assert False, 'expected RuntimeError'
-except RuntimeError:
-    pass

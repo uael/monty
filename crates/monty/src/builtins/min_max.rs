@@ -1,17 +1,16 @@
 //! Implementation of the min() and max() builtin functions.
 
-use std::{cmp::Ordering, mem};
+use std::mem;
 
 use crate::{
     args::{ArgValues, FromArgs},
-    builtins::Builtins,
     bytecode::{CallResult, VM},
     defer_drop, defer_drop_mut,
-    exception_private::{ExcType, ExcTypeExt, RunError, RunResult, SimpleException},
+    exception_private::{ExcType, RunError, RunResult, SimpleException},
     frozen::{FrozenFunction, FrozenFunctions},
     heap::{DropGuard, DropWithContext},
     modules::ModuleFunctions,
-    types::{CmpOrder, PyTrait, allocate_tuple, tuple::TupleVec},
+    types::{Tuple, Type, tuple::TupleVec},
     value::Value,
 };
 
@@ -94,7 +93,7 @@ fn run_min_max(
         let items = if args.len() == 1 {
             args.pop().expect("checked one argument")
         } else {
-            allocate_tuple(TupleVec::from_vec(args), vm.heap)
+            Tuple::allocate(TupleVec::from_vec(args), vm.heap)
         };
         let has_default = default.is_some();
         return vm.call_frozen_exact(
@@ -106,7 +105,7 @@ fn run_min_max(
                 Value::Bool(has_default),
                 Value::Bool(is_min),
                 Value::ModuleFunction(ModuleFunctions::Frozen(FrozenFunctions::KeyWins)),
-                Value::Builtin(Builtins::ExcType(ExcType::ValueError)),
+                Value::from(Type::ValueError),
             ],
         );
     }
@@ -232,16 +231,11 @@ struct MaxArgs {
 /// while `max()` replaces it when the new candidate compares larger. Equal values
 /// keep the existing winner so ties preserve the first-seen item, matching CPython.
 pub(crate) fn candidate_wins(current: &Value, candidate: &Value, is_min: bool, vm: &mut VM<'_>) -> RunResult<bool> {
-    let ordering = match candidate.py_cmp(current, vm)? {
-        CmpOrder::Ordered(ordering) => ordering,
-        // A `NaN` candidate (or `NaN`-carrying container) is neither smaller nor
-        // larger, so it never displaces the incumbent — matching CPython, where
-        // `min`/`max` only swap on a strict `<`/`>` and `NaN` yields neither.
-        CmpOrder::Unordered => return Ok(false),
-        CmpOrder::Incomparable => return Err(ord_not_supported(candidate, current, is_min, vm)),
-    };
-
-    Ok((is_min && ordering == Ordering::Less) || (!is_min && ordering == Ordering::Greater))
+    if is_min {
+        candidate.py_lt_operator(current, vm)
+    } else {
+        candidate.py_gt_operator(current, vm)
+    }
 }
 
 /// Creates the CPython-compatible error for `default=` with multiple positional args.
@@ -252,12 +246,4 @@ fn default_with_multiple_args(func_name: &str) -> RunError {
         format!("Cannot specify a default for {func_name}() with multiple positional arguments"),
     )
     .into()
-}
-
-#[cold]
-fn ord_not_supported(left: &Value, right: &Value, is_min: bool, vm: &VM<'_>) -> RunError {
-    let left_type = left.py_type_name(vm);
-    let right_type = right.py_type_name(vm);
-    let operator = if is_min { "<" } else { ">" };
-    ExcType::type_error_ordering(operator, &left_type, &right_type)
 }

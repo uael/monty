@@ -14,10 +14,13 @@
 //! - It is tested against a fixture the *older* build wrote, which must never be
 //!   regenerated (see `tests/dump_compat.rs`).
 
+pub(crate) mod names;
+
 use ahash::AHashMap;
 use ruff_python_parser::parse_module;
 
 use crate::{
+    bytecode::{LEGACY_COROUTINE_DUMP_VERSION, release_legacy_coroutines},
     heap::Heap,
     intern::{Interns, StringId},
     modules::dataclasses,
@@ -35,6 +38,9 @@ pub(crate) fn upgrade(version: u16, heap: &mut Heap, interns: &mut Interns) {
     }
     if version <= LEGACY_EVAL_OFFSETS_VERSION {
         rebase_legacy_eval_offsets(interns);
+    }
+    if version <= LEGACY_COROUTINE_DUMP_VERSION {
+        release_legacy_coroutines(heap);
     }
 }
 

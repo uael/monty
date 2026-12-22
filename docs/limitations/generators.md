@@ -1,86 +1,60 @@
 # Generators
 
-A function whose body contains `yield` returns a generator, and so does a
-generator expression: the call binds the arguments, and the body runs only when
-something resumes it.
-`next()`, `send()`, `close()`, `throw()`, `for`, unpacking, and every builtin
-that walks an iterator drive it.
-A generator is its own iterator, `finally` blocks run where they stand, and a
-body that raises leaves the generator exhausted exactly as a return does.
-`yield from` delegates to another generator or to any iterable, and a `throw()`
-or a `close()` reaches the receiver first, at every depth.
+Generator functions and expressions, `yield`, `yield from`, `send()`, `throw()`, `close()` and
+`StopIteration.value` are supported.
+See [comprehensions.md](comprehensions.md) for restrictions on generator expression targets and clauses.
 
-While it runs, a generator's frame is an ordinary frame on the VM's own frame
-stack; `yield` lifts it back off into the generator object. Its saved state is
-the frame and nothing else, so what is written below follows from what a frame
-here can hold. A coroutine is the same saved frame, stopping at an `await`
-rather than at a `yield`, so `send()`, `throw()` and `close()` drive one the
-same way; see [asyncio.md](asyncio.md) for where the two part.
+## Missing methods and attributes
 
-## Not implemented
+- `gi_frame`, `gi_code`, `gi_running`, `gi_suspended`, `gi_yieldfrom`, `__name__` and `__qualname__` raise
+    `AttributeError`.
 
-- **Async generators.** A `yield` inside an `async def` is refused at compile
-    time with `'yield' inside an async function is not supported`, rather than
-    building something that does not answer `__aiter__` / `__anext__`.
-- **`gi_frame`, `gi_running`, `gi_code`, `gi_yieldfrom`** and the rest of the
-    introspection attributes are absent. `__iter__`, `__next__`, `send`,
-    `close` and `throw` are answered when they are called on a generator, and
-    any other name raises `AttributeError`. Reading one of the five rather than
-    calling it raises `AttributeError` too, as reading any builtin method
-    does.
-- **A generator expression has a limit on its clauses.** Each `for` and each
-    `if` of one is a level of nesting, and they are counted against the same
-    budget as nesting written out in the source: 200 levels in a release build,
-    where `SyntaxError: Source is too deeply nested` is the refusal. CPython
-    has no such limit. The budget bounds compiler recursion on
-    attacker-controlled source.
-- **`throw()` takes an exception instance only.** CPython also accepts the
-    older `throw(type, value, traceback)` form, deprecated there since 3.12.
-- **A `yield` that can never run does not make a generator.**
-    `def f(): return; yield` is an ordinary function returning `None` here,
-    where CPython's symtable still marks it a generator that stops at once:
-    dead code is dropped before the body is read for a `yield`, so only a
-    `yield` the compiler emits counts. A `yield` under `if False:` is reachable
-    code to the reader and does make one.
+## Behaviour that differs
 
-## Divergences
+- **An unfinished generator never runs its pending `finally` blocks or `with` exits.**
+    CPython closes a generator that is garbage collected, raising `GeneratorExit` at the paused `yield`.
+- **`close()` runs the generator's pending `finally` blocks to completion without returning to the host**, so a
+    host call in them raises the `NotImplementedError` of a synchronous consumer, below.
+- **`throw()` and `close()` reach a `yield from` delegate only when it is a generator.**
+    A delegate that is any other iterator does not have its own `throw()` or `close()` called: the exception is
+    raised in the generator delegating to it.
+- **`throw()` takes one argument**, an exception class or instance; CPython's deprecated
+    `throw(type, value, traceback)` form raises `TypeError`.
+- **Synchronous consumers cannot suspend inside a generator.**
+    `*` unpacking (including `asyncio.gather(*(f(x) for x in xs))`), `sum()`, `sorted()`,
+    `str.join()` and the `itertools` adaptors run the generator to completion without returning to the host, so a host
+    call in its body raises
+    `NotImplementedError: external function 'name' cannot suspend in this synchronous context` inside the generator,
+    where it can be caught.
+    The same restriction applies to user `__next__` methods.
+    To allow suspension, use a [suspendable collection constructor](iter.md), a `for` loop, a list, set or dict
+    comprehension, `next()`, `send()` or `yield from`.
+- **`yield from` cannot delegate to an unread file or to an iterator whose `__next__` is a host function.**
+    These raise `NotImplementedError: yield from: this iterator cannot suspend to the host`.
+    A `__next__` written in Python may call host functions.
+- **Sending a non-`None` value into `yield from` directly over a list** raises `AttributeError` naming `list_iterator` in Monty and `list` in CPython 3.15.
+- **The `RuntimeError` for a `StopIteration` escaping a generator (PEP 479) loses its exception chain**
+    when a synchronous consumer drives the generator (see [exceptions.md](exceptions.md)).
+    Under `next()` or `for`, both `__cause__` and `__context__` are the original `StopIteration`.
+- **`StopIteration.value` is lost when the exception is rebuilt from a copy.**
+    A `StopIteration` that escapes a nested synchronous call (a `sorted()` key, a `__repr__`, a generator driven by
+    `sorted()`) reaches the outer handler with `.value` set to its message, or `None`, and `args` to match:
+    `sorted([1], key=lambda x: next(g()))` for a `g` that returns `[1, 2]` gives `e.value is None` and `e.args == ()`.
+    A string value survives as the message, but not its identity.
+- **An uncaught `StopIteration` shows its value only when it is a string.**
+    The message a host receives is the exception's text, so `next(g())` escaping the sandbox for a `g` that returns
+    `[1, 2]` reports `StopIteration` with no message, where CPython prints `StopIteration: [1, 2]`.
+    Inside the sandbox, `str(e)`, `repr(e)` and `e.args` match CPython.
+- **A host function that raises `StopIteration(5)` gives the sandbox `e.value == '5'`**, a string, because only the
+    message crosses the host boundary.
 
-- **An unfinished generator that is collected does not run its `finally`
-    blocks.** CPython closes a generator when it is finalized, which runs them.
-    Destruction here is an iterative heap walk that cannot re-enter the VM to run
-    Python, so the saved frame's values are released and its `finally` blocks are
-    not. An explicit `close()` runs them, and a generator driven to exhaustion
-    runs them normally, where they stand.
+## Rejected at parse time
 
-- **A generator that a lazy builtin walks cannot suspend to the host.**
-    `send()`, `__next__()`, `for`, a comprehension, unpacking, the `next()`,
-    `any()` and `all()` builtins, `str.join()`, `list.extend()`, `map()`,
-    `filter()`, `zip()`, `enumerate()`, and `list()`, `tuple()`, `set()`,
-    `frozenset()`, `dict()`, `sum()`, `sorted()`, `min()` and `max()` of one
-    iterable all step the generator's frame on the VM's own loop, so a host
-    call inside the body suspends the session as it would anywhere, and the
-    read survives a dump. A builtin that wraps the generator in an iterator of
-    its own, as an `itertools` adaptor does, still walks it through a nested
-    run of the VM loop. A
-    host suspension cannot cross that boundary, so it is reported inside the
-    generator as a `NotImplementedError` that names the external function. This
-    is the restriction every synchronous re-entry in Monty carries, not one
-    generators add.
+- Async generator functions (`async def` containing `yield`) raise `NotImplementedError`.
+    Async generator expressions (`async for` or `await` in the deferred body) also raise `NotImplementedError`.
+    `yield from` inside `async def` raises CPython's `SyntaxError: 'yield from' inside async function`.
 
-- **A returned value reaches a `yield from` but not a `StopIteration`.**
-    `return value` inside a generator body gives that value to a `yield from`
-    waiting on it, which is where CPython reads it from too. A resumer that
-    catches the `StopIteration` instead finds nothing on it: `e.args` is empty
-    and `e.value` raises `AttributeError`, because an exception here carries a
-    message rather than a Python object. The value travels inside the
-    interpreter, so only the delegation can read it.
+## Tracebacks
 
-- **A receiver of a `yield from` that is no generator is never closed.** PEP 380
-    closes the receiver before the exception of a `throw()`, and before the exit
-    of a `close()`, reaches the generator that waits on it. That happens here for
-    a receiver that is a generator, at every depth, innermost first. A receiver
-    that is any other iterator is dropped instead, so a `close` method on a
-    hand-written iterator class does not run.
-
-- **`yield` outside a function** raises `SyntaxError: 'yield' outside function`
-    at compile time, as in CPython. A class body counts as outside a function.
+- A frame paused at a `yield from` statement that fills its line shows carets under the statement, which CPython
+    omits; `x = yield from inner()` matches CPython.

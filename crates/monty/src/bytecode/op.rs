@@ -10,15 +10,10 @@
 //! - `W` suffix, 2 bytes (u16/i16): `LoadLocalW`, `Jump`, `LoadConst`
 //! - Compound (multiple operands): `CallFunctionKw` (u8 + u8), `MakeClosure` (u16 + u8 + u8),
 //!   `LoadName` (u16 + u16 + u8)
-//!
-//! A `name` operand is a u16 index into the name table of the code object that holds the
-//! instruction (`Code::name`), never a session `StringId`, and a `function` operand is a u16
-//! index into its function table (`Code::function`), never a session `FunctionId`: a session
-//! keeps every string and function it compiles, so only what one body uses bounds the operand.
 
+use strum::FromRepr;
 #[cfg(test)]
 use strum::IntoEnumIterator;
-use strum::{EnumIter, FromRepr};
 
 use crate::{bytecode::builder::RelativeOffset, expressions::CmpOperator};
 
@@ -33,10 +28,14 @@ pub const FORMAT_VALUE_HAS_SPEC: u8 = 0x04;
 /// emitted before the value.
 pub const FORMAT_VALUE_STATIC_SPEC: u8 = 0x08;
 
-/// `Assert`/`AssertFailed` flag: the assert is a fused comparison. When set,
+/// `Assert`/`AssertFailed` flag: retain comparison operands for failure detail. When set,
 /// the low nibble of the flags operand holds [`CmpOperator::as_operand`] and
 /// the opcode pops two comparison operands instead of one test value.
 pub const ASSERT_CMP_FLAG: u8 = 0x10;
+
+/// `Assert` flag: the validated truth value sits above the retained operands.
+/// Older bytecode leaves it unset and the opcode evaluates the test itself.
+pub const ASSERT_CHECKED: u8 = 0x20;
 
 /// `MatchShape` flag: test for a mapping (`dict` and its subclasses) rather
 /// than a sequence (`list`, `tuple`, `range`, `deque` - never `str`/`bytes`).
@@ -54,7 +53,26 @@ pub const MATCH_KEYS_VALUES: u8 = 0;
 /// entries the keys did not consume, for a `**rest` capture.
 pub const MATCH_KEYS_REST: u8 = 1;
 
-/// Encodes an optional fused comparison into the `Assert`/`AssertFailed`
+/// `ImportStar` mode: `[module] -> [module, names]`, the list of names
+/// `from module import *` binds: `module.__all__`, else its public names.
+pub const IMPORT_STAR_NAMES: u8 = 0;
+
+/// `ImportStar` mode: `[module, iter, name] -> [module, iter, name, value]`,
+/// reading the attribute. May suspend, for a property such as `os.environ`.
+pub const IMPORT_STAR_LOAD: u8 = 1;
+
+/// `ImportStar` mode: `[name, value] -> []`, binding the name in the frame's
+/// namespace (locals dict, globals dict or a global slot).
+pub const IMPORT_STAR_BIND: u8 = 2;
+
+/// `Yield` mode: `[value] -> [sent]`, suspending the generator with `value`.
+pub const YIELD_VALUE: u8 = 0;
+
+/// `Yield` mode: `[iterator, sent] -> [result]`, advancing the delegate of a
+/// `yield from` and re-executing until it is exhausted with `result`.
+pub const YIELD_FROM: u8 = 1;
+
+/// Encodes an optional comparison operator into the `Assert`/`AssertFailed`
 /// flags operand: `ASSERT_CMP_FLAG | as_operand` when present, `0` when not.
 pub fn assert_flags(cmp_op: Option<CmpOperator>) -> u8 {
     cmp_op.map_or(0, |op| ASSERT_CMP_FLAG | op.as_operand())
@@ -64,7 +82,7 @@ pub fn assert_flags(cmp_op: Option<CmpOperator>) -> u8 {
 /// or hand-built bytecode — callers treat that as an internal error).
 #[expect(
     clippy::option_option,
-    reason = "outer = valid encoding, inner = fused comparison present"
+    reason = "outer = valid encoding, inner = comparison detail present"
 )]
 pub fn decode_assert_flags(flags: u8) -> Option<Option<CmpOperator>> {
     if flags == 0 {
@@ -86,8 +104,10 @@ pub fn decode_assert_flags(flags: u8) -> Option<Option<CmpOperator>> {
 /// Opcode bytes are part of Monty's serialized `Code` format. Explicit
 /// discriminants prevent source reordering or removal from changing that format
 /// accidentally; intentional renumbering requires a dump-format version bump.
+#[monty_macros::explicit_discriminants(checksum = 0x3282_93d1_fd9b_84f6)]
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, FromRepr)]
+#[cfg_attr(test, derive(strum::EnumIter))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr)]
 pub enum Opcode {
     // === Stack Operations (no operand) ===
     /// Discard top of stack.
@@ -141,13 +161,13 @@ pub enum Opcode {
     /// Delete local variable. Operand: u8 slot.
     DeleteLocal = 21,
     /// Load global in call context: pushes an external function for undefined names
-    /// instead of yielding `NameLookup`. Operands: u16 slot, u16 name.
+    /// instead of yielding `NameLookup`. Operands: u16 slot, u16 name_id.
     ///
     /// Used when compiling function calls like `foo()` where `foo` is a global.
     /// If the variable is defined, behaves identically to `LoadGlobal`.
     /// If undefined, pushes an `ExtFunction` value so execution continues to `CallFunction`,
     /// which naturally yields `FunctionCall` instead of `NameLookup`.
-    /// The name is encoded in the operand because global and local slot indices
+    /// The name_id is encoded in the operand because global and local slot indices
     /// belong to different namespaces — using the current frame's local_names would
     /// return the wrong name when called from inside a function.
     LoadGlobalCallable = 22,
@@ -277,10 +297,9 @@ pub enum Opcode {
     /// Used after building the args list to create the final args tuple
     /// for `CallFunctionEx`.
     ListToTuple = 70,
-    /// Pop mapping, pop dict, update dict with mapping. Operand: u16 name of the
-    /// callee, or `u16::MAX` when the compiler knows no callee.
+    /// Pop mapping, pop dict, update dict with mapping. Operand: u16 func_name_id.
     ///
-    /// Used for `**kwargs` unpacking. The callee name is used for error messages
+    /// Used for `**kwargs` unpacking. The func_name_id is used for error messages
     /// when the mapping contains non-string keys.
     DictMerge = 71,
 
@@ -310,14 +329,14 @@ pub enum Opcode {
     BinarySubscr = 75,
     /// a[b] = c: pop value, pop index, pop obj.
     StoreSubscr = 76,
-    /// Pop obj, push obj.attr. Operand: u16 name.
+    /// Pop obj, push obj.attr. Operand: u16 name_id.
     LoadAttr = 77,
-    /// Pop module, push module.attr for `from ... import`. Operand: u16 name.
+    /// Pop module, push module.attr for `from ... import`. Operand: u16 name_id.
     ///
     /// Missing attributes raise `ImportError` using the frame's `import_from_module`:
     /// host-provided values need not be `Module`s.
     LoadAttrImport = 78,
-    /// Pop value, pop obj, set obj.attr. Operand: u16 name.
+    /// Pop value, pop obj, set obj.attr. Operand: u16 name_id.
     StoreAttr = 79,
 
     // === Function Calls ===
@@ -342,19 +361,20 @@ pub enum Opcode {
     ///
     /// Stack: [callable, pos_args..., kw_values...]
     /// After the two count bytes, there are kw_count little-endian u16 values,
-    /// each being the name of the corresponding keyword argument.
+    /// each being a StringId index for the corresponding keyword argument name.
     CallFunctionKw = 83,
-    /// Call attribute on object. Operands: u16 name, u8 arg_count.
+    /// Call attribute on object. Operands: u16 name_id, u8 arg_count.
     ///
-    /// This is used for both method calls (`obj.method(args)`) and module
-    /// attribute calls (`module.func(args)`). The attribute is looked up
-    /// on the object and called with the given arguments.
+    /// New code emits this only for calls without arguments (`obj.method()`), where the
+    /// lookup order cannot be observed; dumps before version 19 use it for positional calls too.
     CallAttr = 84,
-    /// Call attribute with keyword args. Operands: u16 name, u8 pos_count, u8 kw_count, then kw_count u16 name indices.
+    /// Legacy call from dumps before version 19; new code emits `CallPreparedAttr`.
+    /// Operands: u16 name_id, u8 pos_count, u8 kw_count, then kw_count u16 name indices.
     ///
+    /// Looks the attribute up after the arguments have run.
     /// Stack: [obj, pos_args..., kw_values...]
     /// After the operands, there are kw_count little-endian u16 values,
-    /// each being the name of the corresponding keyword argument.
+    /// each being a StringId index for the corresponding keyword argument name.
     CallAttrKw = 85,
     /// Call a defined function with *args tuple and **kwargs dict. Operand: u8 flags.
     ///
@@ -368,7 +388,8 @@ pub enum Opcode {
     ///
     /// Used for calls with `*args` and/or `**kwargs` unpacking.
     CallFunctionExtended = 86,
-    /// Call attribute with *args tuple and **kwargs dict. Operands: u16 name, u8 flags.
+    /// Legacy call from dumps before version 19; new code emits `CallPreparedAttrExtended`.
+    /// Looks the attribute up after the arguments have run. Operands: u16 name_id, u8 flags.
     ///
     /// Flags:
     /// - bit 0: has kwargs dict on stack
@@ -384,13 +405,13 @@ pub enum Opcode {
     // === Control Flow ===
     /// Unconditional relative jump. Operand: i16 offset.
     Jump = 88,
-    /// Jump if TOS truthy, always pop. Operand: i16 offset.
+    /// Pop the condition and jump if true. Operand: i16 offset.
     JumpIfTrue = 89,
-    /// Jump if TOS falsy, always pop. Operand: i16 offset.
+    /// Pop the condition and jump if false. Operand: i16 offset.
     JumpIfFalse = 90,
-    /// Jump if TOS truthy (keep), else pop. Operand: i16 offset.
+    /// Legacy short-circuit jump: truth-test TOS, keeping it only on a true jump.
     JumpIfTrueOrPop = 91,
-    /// Jump if TOS falsy (keep), else pop. Operand: i16 offset.
+    /// Legacy short-circuit jump: truth-test TOS, keeping it only on a false jump.
     JumpIfFalseOrPop = 92,
 
     // === Iteration ===
@@ -400,9 +421,9 @@ pub enum Opcode {
     ForIter = 94,
 
     // === Function Definition ===
-    /// Create function object. Operands: u16 function, u8 defaults_count.
+    /// Create function object. Operand: u16 func_id.
     MakeFunction = 95,
-    /// Create closure. Operands: u16 function, u8 defaults_count, u8 cell_count.
+    /// Create closure. Operands: u16 func_id, u8 cell_count.
     MakeClosure = 96,
 
     // === Exception Handling ===
@@ -425,37 +446,15 @@ pub enum Opcode {
     ReturnValue = 101,
 
     // === Async/Await ===
-    /// Replace the TOS awaitable with what drives the wait.
+    /// Await the TOS value, as bytecode compiled before `GetAwaitable` does.
     ///
-    /// A coroutine, an `ExternalFuture` and a `GatherFuture` drive their own
-    /// wait and stay where they are. Anything else must define `__await__`,
-    /// and what that hands back takes its place. The `Send` loop the compiler
-    /// emits after this steps whichever it is; see `Expr::Await`.
+    /// For `ExternalFuture`: if resolved, pushes result; if pending, blocks task.
+    /// For a coroutine: runs its unstarted body as an ordinary frame.
+    /// For `GatherFuture`: spawns all coroutines as tasks and blocks until completion.
     ///
     /// Raises `TypeError` if TOS is not awaitable.
-    /// Raises `RuntimeError` if the coroutine has already been awaited.
+    /// Raises `RuntimeError` if coroutine/future has already been awaited.
     Await = 102,
-
-    // === Generators ===
-    /// Suspend the running generator, handing TOS to whoever resumed it.
-    ///
-    /// A return that keeps the frame: the frame's stack region and its slice of
-    /// the exception stack move into the generator object, the frame is popped,
-    /// and the yielded value is pushed onto the resumer's operand stack exactly
-    /// where a call's return value would land. Resuming pushes the frame back
-    /// and leaves the sent value on top, which is what this instruction's result
-    /// is, so `x = yield v` reads it.
-    Yield = 137,
-
-    /// One step of a `yield from` delegation. Operand: the offset past the
-    /// loop, taken when the receiver is done.
-    ///
-    /// TOS is the value to send and TOS1 the receiver. When the receiver
-    /// yields, TOS becomes what it yielded and the receiver stays beneath, so
-    /// the [`Yield`](Self::Yield) that follows hands it straight out. When the
-    /// receiver is done, both are popped, what it returned is pushed in their
-    /// place, and the jump leaves the loop.
-    Send = 131,
 
     // === Unpacking ===
     /// Unpack TOS into n values. Operand: u8 count.
@@ -470,6 +469,7 @@ pub enum Opcode {
     // === Module Operations ===
     /// Load a top-level module. Operand: u16 module-name StringId.
     /// Pushes a built-in module or suspends with an import OS call for the host's value.
+    /// A name of only dots (`..`) loads a relative import's package, found from `__package__` or `__name__`.
     LoadModule = 106,
     /// Pop a module, push its submodule. Operands: u16 attribute ID, u16 dotted-path ID.
     /// Missing submodules raise `ModuleNotFoundError`; built-ins add "is not a package".
@@ -548,7 +548,7 @@ pub enum Opcode {
     /// comprehension's nesting depth (almost always tiny).
     LiftToTop = 115,
     /// Raise `UnboundLocalError: cannot access local variable 'NAME' where
-    /// it is not associated with a value`. Operand: u16 name.
+    /// it is not associated with a value`. Operand: u16 name_id.
     ///
     /// Emitted by the comprehension compiler at sites where static analysis
     /// proves a comp-target read happens before the corresponding `for`
@@ -570,12 +570,11 @@ pub enum Opcode {
     /// available — we synthesise the equivalent by peeking the receiver.
     MethodDictMerge = 117,
 
-    // Both assert opcodes use `assert_flags`; `ASSERT_CMP_FLAG` selects the
-    // fused-comparison form and the low nibble stores the comparison operator.
-    /// Fused bare `assert`: stack [..., test] -> [...], or with
-    /// `ASSERT_CMP_FLAG` [..., lhs, rhs] -> [...]. Falls through on success;
-    /// failures raise `AssertionError` with the operand repr(s), except
-    /// literal `False` which has no detail. Comparison errors match `Compare*`.
+    // Both assert opcodes use `assert_flags`; `ASSERT_CMP_FLAG` selects
+    // comparison detail and the low nibble stores the comparison operator.
+    /// Bare `assert`: consumes the test or comparison operands for failure detail.
+    /// With `ASSERT_CHECKED`, consumes the validated bool above them; otherwise
+    /// evaluates the test itself for compatibility with older bytecode.
     Assert = 118,
     /// Raise for failed `assert test, msg`: stack [..., test, msg] -> raises,
     /// or with `ASSERT_CMP_FLAG` [..., lhs, rhs, msg] -> raises. The message
@@ -592,8 +591,8 @@ pub enum Opcode {
     /// Push a name resolved at runtime through the frame's namespace: locals
     /// dict → globals (slot array or dict) → builtins → module dunders and
     /// host lookup (slot globals only) → `NameError`. Operands: u16 slot,
-    /// u16 name, u8 flags (`NAME_*`). The slot is the session global slot
-    /// for that name, so with slot globals the tail is exactly `LoadGlobal` /
+    /// u16 name_id, u8 flags (`NAME_*`). The slot is the session global slot
+    /// for `name_id`, so with slot globals the tail is exactly `LoadGlobal` /
     /// `LoadGlobalCallable`; unused with dict globals.
     LoadName = 122,
     /// Pop and bind a name through the frame's namespace. Operands as `LoadName`.
@@ -622,28 +621,52 @@ pub enum Opcode {
     /// becomes `[v, a, b, c]`. Operand: u8 n. The inverse of `LiftToTop`; the
     /// pattern compiler uses it to park a capture under the pattern's temporaries.
     SinkTop = 129,
-
-    /// Pop a zero-arg thunk, push a `TypeAliasType` that calls it on the first
-    /// `__value__` read. Operand: u16 name (the alias's `__name__`).
-    MakeTypeAlias = 132,
-
-    // === `del` on containers ===
-    /// `del a[b]`: pop index, pop obj, remove the item.
-    DeleteSubscr = 133,
-    /// `del a.b`: pop obj, remove the attribute. Operand: u16 name.
-    DeleteAttr = 134,
-
-    // === PEP 750 template construction ===
-    /// Pop format_spec, conversion, expression and value (in that order from
-    /// TOS) and push one `string.templatelib.Interpolation`.
-    BuildInterpolation = 135,
-    /// Pop the interpolations tuple then the strings tuple, push a
-    /// `string.templatelib.Template`.
-    BuildTemplate = 136,
-
     /// `raise exc from cause`: stack `[exc, cause] -> []`. The cause becomes the
     /// raised exception's `__cause__` and suppresses its `__context__`.
     RaiseFrom = 130,
+    /// One step of `from m import *`. Operand: u8 mode (`IMPORT_STAR_NAMES`,
+    /// `IMPORT_STAR_LOAD` or `IMPORT_STAR_BIND`); see `Compiler::compile_import_star`
+    /// for the loop the three modes form.
+    ImportStar = 131,
+    /// Suspends the running generator. Operand: u8 mode, `YIELD_VALUE` or
+    /// `YIELD_FROM`; see `VM::yield_from` for how delegation re-executes it.
+    Yield = 132,
+    /// `del obj[index]`: pop index and object.
+    DeleteSubscr = 133,
+    /// Delete a local slot numbered above 255 or in class scope. Operands: u16 slot, u8 class-scope flag.
+    DeleteLocalW = 134,
+    /// Resolves metaclass conflicts before the class body can run.
+    ///
+    /// Stack: `[name, bases, keyword values..., initial metaclass]` -> `[metaclass, name, bases, keyword values...]`.
+    /// The operand counts keyword values other than the explicit metaclass.
+    SelectMetaclass = 135,
+    /// Replace TOS with its validated truth value, suspending in user hooks if needed.
+    ToBool = 136,
+    /// Stack: receiver -> implicit argument, target. Undefined means no implicit argument,
+    /// or, in the target slot, dispatch by name on the saved receiver.
+    PrepareCallAttr = 137,
+    /// Calls the selected target with positional and inline keyword arguments.
+    CallPreparedAttr = 138,
+    /// Calls with an args tuple and optional kwargs. MethodDictMerge uses the original receiver above the target.
+    CallPreparedAttrExtended = 139,
+    /// Push an unresolved import without running it. Operand: u16 resolver function ID.
+    LoadLazyImport = 140,
+
+    // === Opcodes of the uael/monty fork ===
+    // They count down from 255, so upstream's numbering, which counts up, never takes one.
+    /// Pop a zero-arg thunk, push a `TypeAliasType` that calls it on the first
+    /// `__value__` read. Operand: u16 name (the alias's `__name__`).
+    MakeTypeAlias = 255,
+    /// Pop format_spec, conversion, expression and value (in that order from
+    /// TOS) and push one `string.templatelib.Interpolation`.
+    BuildInterpolation = 254,
+    /// Pop the interpolations tuple then the strings tuple, push a
+    /// `string.templatelib.Template`.
+    BuildTemplate = 253,
+    /// Replace TOS with what the `LoadNone; Yield YIELD_FROM` after it delegates to: a
+    /// coroutine stays, an object is replaced by what its `__await__` returns. A future is
+    /// awaited at once instead, as `Await` awaits it, and the delegation is skipped.
+    GetAwaitable = 252,
 }
 
 /// `LoadName` flag: the load is in call position, so an unresolved name under
@@ -654,6 +677,8 @@ pub(crate) const NAME_CALLABLE: u8 = 0x01;
 /// snippet's top level, or any global reference from a scope compiled under
 /// dict globals.
 pub(crate) const NAME_GLOBAL_ONLY: u8 = 0x02;
+/// `LoadName` flag: require a namespace binding instead of synthesizing a module dunder or asking the host.
+pub(crate) const NAME_REQUIRE_BINDING: u8 = 0x04;
 // Samuel: do not remove this comment!
 // NOTE: opcodes serialize as a single byte, hard-capping this enum at 256
 // variants — roughly half are already taken. Spend slots sparingly: prefer a
@@ -684,7 +709,6 @@ impl Opcode {
     fn operand_shape(self) -> OperandShape {
         match self {
             Self::Pop
-            | Self::Yield
             | Self::Dup
             | Self::Dup2
             | Self::Rot2
@@ -719,6 +743,7 @@ impl Opcode {
             | Self::CompareIsNot
             | Self::CompareIn
             | Self::CompareNotIn
+            | Self::ToBool
             | Self::UnaryNot
             | Self::UnaryNeg
             | Self::UnaryPos
@@ -740,6 +765,9 @@ impl Opcode {
             | Self::ListToTuple
             | Self::BinarySubscr
             | Self::StoreSubscr
+            | Self::DeleteSubscr
+            | Self::BuildInterpolation
+            | Self::BuildTemplate
             | Self::GetIter
             | Self::Raise
             | Self::RaiseFrom
@@ -748,13 +776,11 @@ impl Opcode {
             | Self::CheckExcMatch
             | Self::ReturnValue
             | Self::Await
+            | Self::GetAwaitable
             | Self::Nop
             | Self::BeforeWith
             | Self::WithExit
             | Self::WithExceptStart
-            | Self::DeleteSubscr
-            | Self::BuildInterpolation
-            | Self::BuildTemplate
             | Self::BuildCell => OperandShape::None,
             Self::LoadLocal
             | Self::StoreLocal
@@ -774,9 +800,13 @@ impl Opcode {
             | Self::MatchKeys
             | Self::MatchClass
             | Self::MatchAttr
-            | Self::SinkTop => OperandShape::U8,
+            | Self::SinkTop
+            | Self::SelectMetaclass
+            | Self::ImportStar
+            | Self::Yield => OperandShape::U8,
             Self::LoadSmallInt => OperandShape::I8,
             Self::LoadModule
+            | Self::LoadLazyImport
             | Self::LoadConst
             | Self::LoadLocalW
             | Self::StoreLocalW
@@ -792,27 +822,31 @@ impl Opcode {
             | Self::BuildFString
             | Self::DictMerge
             | Self::LoadAttr
+            | Self::PrepareCallAttr
             | Self::LoadAttrImport
             | Self::StoreAttr
             | Self::DeleteGlobal
             | Self::RaiseUnboundLocal
             | Self::MethodDictMerge
-            | Self::DeleteAttr
             | Self::MakeTypeAlias => OperandShape::U16,
             Self::Jump
             | Self::JumpIfTrue
             | Self::JumpIfFalse
             | Self::JumpIfTrueOrPop
             | Self::JumpIfFalseOrPop
-            | Self::ForIter
-            | Self::Send => OperandShape::Offset,
+            | Self::ForIter => OperandShape::Offset,
             Self::CallBuiltinFunction | Self::CallBuiltinType | Self::UnpackEx => OperandShape::U8U8,
-            Self::CallAttr | Self::CallAttrExtended | Self::MakeFunction | Self::MatchShape => OperandShape::U16U8,
+            Self::CallAttr
+            | Self::CallAttrExtended
+            | Self::CallPreparedAttrExtended
+            | Self::MakeFunction
+            | Self::MatchShape
+            | Self::DeleteLocalW => OperandShape::U16U8,
             Self::LoadGlobalCallable | Self::LoadSubmodule => OperandShape::U16U16,
             Self::MakeClosure => OperandShape::U16U8U8,
             Self::LoadName | Self::StoreName | Self::DeleteName => OperandShape::U16U16U8,
             Self::CallFunctionKw => OperandShape::CallKw,
-            Self::CallAttrKw => OperandShape::CallAttrKw,
+            Self::CallAttrKw | Self::CallPreparedAttr => OperandShape::CallAttrKw,
         }
     }
 }
@@ -840,7 +874,7 @@ pub enum Operand<'a> {
     /// Absolute jump target. `emit_with_operand` computes the signed i16
     /// relative offset (`target - (jump_start + 3)`) and writes it to bytecode
     /// as a little-endian i16. Required for jump opcodes: `Jump`, `JumpIfTrue`,
-    /// `JumpIfFalse`, `JumpIfTrueOrPop`, `JumpIfFalseOrPop`, `ForIter`.
+    /// the conditional jumps, and `ForIter`.
     ///
     /// Forward jumps pass `current_offset()` as a self-referential placeholder
     /// (yielding a -3 relative offset); `patch_jump` overwrites it once the
@@ -853,13 +887,13 @@ pub enum Operand<'a> {
     U16U8(u16, u8),
     /// Two u16 little-endian (e.g. `LoadGlobalCallable`).
     U16U16(u16, u16),
-    /// Two u16 little-endian then a u8 (the `*Name` opcodes: slot, name, flags).
+    /// Two u16 little-endian then a u8 (the `*Name` opcodes: slot, name_id, flags).
     U16U16U8(u16, u16, u8),
     /// u16 then two u8s (e.g. `MakeClosure`).
     U16U8U8(u16, u8, u8),
-    /// `CallFunctionKw` shape: pos_count (u8), kw_count (u8), kw_count * name (u16 each).
+    /// `CallFunctionKw` shape: pos_count (u8), kw_count (u8), kw_count * name_id (u16 each).
     CallKw { pos_count: u8, kwname_ids: &'a [u16] },
-    /// `CallAttrKw` shape: attr_name_id (u16), pos_count (u8), kw_count (u8), kw_count * name (u16 each).
+    /// `CallAttrKw` shape: attr_name_id (u16), pos_count (u8), kw_count (u8), kw_count * name_id (u16 each).
     CallAttrKw {
         attr_name_id: u16,
         pos_count: u8,
@@ -931,14 +965,8 @@ impl Opcode {
                 if flags & FORMAT_VALUE_HAS_SPEC != 0 { -1 } else { 0 }
             }
             (UnpackSequence, Operand::U8(n)) => i32::from(n) - 1,
-            // Fused forms pop two test operands; `AssertFailed` also pops the
-            // explicit message before entering dead code.
             (Assert, Operand::U8(flags)) => {
-                if flags & ASSERT_CMP_FLAG != 0 {
-                    -2
-                } else {
-                    -1
-                }
+                -1 - i32::from(flags & ASSERT_CMP_FLAG != 0) - i32::from(flags & ASSERT_CHECKED != 0)
             }
             (AssertFailed, Operand::U8(flags)) => {
                 if flags & ASSERT_CMP_FLAG != 0 {
@@ -962,6 +990,8 @@ impl Opcode {
             (MakeFunction, Operand::U16U8(_, defaults)) => 1 - i32::from(defaults),
             // `MatchShape` pushes the test result above the subject it inspects.
             (MatchShape, Operand::U16U8(..)) => 1,
+            (PrepareCallAttr, Operand::U16(_)) => 1,
+            (CallPreparedAttrExtended, Operand::U16U8(_, flags)) => -(3 + i32::from(flags & 1)),
             (CallAttr, Operand::U16U8(_, arg_count)) => -i32::from(arg_count),
             (CallAttrExtended, Operand::U16U8(_, flags)) => -(1 + i32::from(flags & 0x01)),
 
@@ -977,13 +1007,13 @@ impl Opcode {
                 -(i32::from(pos_count) + kw_count)
             }
             (
-                CallAttrKw,
+                CallAttrKw | CallPreparedAttr,
                 Operand::CallAttrKw {
                     pos_count, kwname_ids, ..
                 },
             ) => {
                 let kw_count = i32::try_from(kwname_ids.len()).expect("keyword count exceeds i32");
-                -(i32::from(pos_count) + kw_count)
+                -(i32::from(pos_count) + kw_count + i32::from(self == CallPreparedAttr))
             }
 
             // === Fixed-effect, no operand ===
@@ -1003,7 +1033,7 @@ impl Opcode {
                 | CompareIn | CompareNotIn,
                 Operand::None,
             ) => -1,
-            (UnaryNot | UnaryNeg | UnaryPos | UnaryInvert, Operand::None) => 0,
+            (ToBool | UnaryNot | UnaryNeg | UnaryPos | UnaryInvert, Operand::None) => 0,
             (
                 InplaceAdd | InplaceSub | InplaceMul | InplaceDiv | InplaceFloorDiv | InplaceMod | InplacePow
                 | InplaceAnd | InplaceOr | InplaceXor | InplaceLShift | InplaceRShift,
@@ -1019,7 +1049,9 @@ impl Opcode {
             (BuildInterpolation, Operand::None) => -3,
             // Two tuples in, one `Template` out.
             (BuildTemplate, Operand::None) => -1,
-            (GetIter | Await | Yield, Operand::None) => 0,
+            // The thunk is replaced in place by the alias object.
+            (MakeTypeAlias, Operand::U16(_)) => 0,
+            (GetIter | Await | GetAwaitable, Operand::None) => 0,
             (Raise, Operand::None) => -1,
             (RaiseFrom, Operand::None) => -2,
             (Reraise | ClearException | CheckExcMatch, Operand::None) => 0,
@@ -1032,7 +1064,7 @@ impl Opcode {
             // === Fixed-effect, U8 operand ===
             (LoadLocal, Operand::U8(_)) => 1,
             (StoreLocal, Operand::U8(_)) => -1,
-            (DeleteLocal, Operand::U8(_)) => 0,
+            (DeleteLocal, Operand::U8(_)) | (DeleteLocalW, Operand::U16U8(..)) => 0,
             // `ListAppend`/`SetAdd`/`DictSetItem` carry a u8 stack-depth operand
             // that names which collection below TOS to extend; the stack
             // effect itself is fixed.
@@ -1040,8 +1072,9 @@ impl Opcode {
             (DictSetItem, Operand::U8(_)) => -2,
             // `DictUpdate`/`SetExtend` also take a u8 stack-depth operand.
             (DictUpdate | SetExtend, Operand::U8(_)) => -1,
-            // `LiftToTop(n)` / `SinkTop(n)` reorder the stack — net effect 0.
-            (LiftToTop | SinkTop, Operand::U8(_)) => 0,
+            // These opcodes reorder the stack without changing its depth.
+            // `SelectMetaclass` also replaces the initial metaclass with the selected one.
+            (LiftToTop | SinkTop | SelectMetaclass, Operand::U8(_)) => 0,
             // `MatchKeys` either pushes `[values_or_None, bool]` above the subject
             // and keys, or replaces both with the `**rest` dict.
             (MatchKeys, Operand::U8(mode)) => {
@@ -1055,6 +1088,22 @@ impl Opcode {
             (MatchClass, Operand::U8(_)) => 1,
             // `MatchAttr` pushes `[value, bool]` above the subject, class and names.
             (MatchAttr, Operand::U8(_)) => 2,
+            // `ImportStar` pushes the names or a value, or pops a name and its value.
+            (ImportStar, Operand::U8(mode)) => {
+                if mode == IMPORT_STAR_BIND {
+                    -2
+                } else {
+                    1
+                }
+            }
+            // A yielded value is replaced by the sent one; a delegate is replaced by its result.
+            (Yield, Operand::U8(mode)) => {
+                if mode == YIELD_FROM {
+                    -1
+                } else {
+                    0
+                }
+            }
 
             // === Fixed-effect, no operand (context managers) ===
             // `BeforeWith` pushes the `__enter__` result on top of the existing ctx.
@@ -1067,21 +1116,18 @@ impl Opcode {
             (WithExceptStart, Operand::None) => 1,
 
             // === Fixed-effect, U16 operand ===
-            (LoadConst | LoadModule, Operand::U16(_)) => 1,
+            (LoadConst | LoadModule | LoadLazyImport, Operand::U16(_)) => 1,
             (LoadLocalW | LoadGlobal | LoadCell, Operand::U16(_)) => 1,
             (StoreLocalW | StoreGlobal | StoreCell, Operand::U16(_)) => -1,
             (DeleteGlobal | DeleteCell, Operand::U16(_)) => 0,
             (LoadAttr | LoadAttrImport, Operand::U16(_)) => 0,
             (StoreAttr, Operand::U16(_)) => -2,
-            (DeleteAttr, Operand::U16(_)) => -1,
-            // The thunk is replaced in place by the alias object.
-            (MakeTypeAlias, Operand::U16(_)) => 0,
-            // `DictMerge` takes a u16 operand carrying the callee name for
+            // `DictMerge` takes a u16 operand carrying the func_name_id for
             // the duplicate-key TypeError message. `MethodDictMerge` shares
             // the stack effect and additionally peeks the receiver under
             // the popped operands to qualify the error wording.
             (DictMerge | MethodDictMerge, Operand::U16(_)) => -1,
-            // `RaiseUnboundLocal(name)` always raises — fall-through is dead
+            // `RaiseUnboundLocal(name_id)` always raises — fall-through is dead
             // code, but the tracker absorbs the bytes with effect 0 before the
             // following region starts.
             (RaiseUnboundLocal, Operand::U16(_)) => 0,
@@ -1104,11 +1150,6 @@ impl Opcode {
             (JumpIfTrue | JumpIfFalse | JumpIfTrueOrPop | JumpIfFalseOrPop, Operand::Offset(_)) => -1,
             // `ForIter` adds the value yielded by the iterator to the stack.
             (ForIter, Operand::Offset(_)) => 1,
-            // The fall-through effect: the sent value is replaced by what the
-            // receiver yielded, with the receiver still beneath it. Taking the
-            // jump instead leaves one value where both were, which the jump
-            // target's own depth records, exactly as `ForIter`'s does.
-            (Send, Operand::Offset(_)) => 0,
 
             // Catch-all: opcode emitted with the wrong operand variant, or a
             // new opcode added without an arm above. Every opcode has exactly
@@ -1133,20 +1174,18 @@ impl Opcode {
             Self::Jump => 0,
             // Pop condition on either path.
             Self::JumpIfTrue | Self::JumpIfFalse => -1,
-            // Pop condition on fall-through, keep it on jump-taken.
             Self::JumpIfTrueOrPop | Self::JumpIfFalseOrPop => 0,
+            // Pop the bool, retaining the original operand on jump-taken.
             // Pop iterator on jump-taken (no value pushed).
             Self::ForIter => -1,
-            // Receiver and sent value both go, replaced by the result.
-            Self::Send => -1,
             _ => panic!("Opcode::jump_taken_delta: {self:?} is not a jump opcode"),
         }
     }
 }
 
-/// Computes an FNV-1a hash over the canonical opcode table.
+/// Pins the operand layout for each opcode byte independently of the discriminant check.
 #[cfg(test)]
-pub(crate) fn opcode_fingerprint() -> u64 {
+pub(crate) fn opcode_operand_shapes_fingerprint() -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
 
@@ -1154,12 +1193,7 @@ pub(crate) fn opcode_fingerprint() -> u64 {
     let mut opcodes = Opcode::iter().collect::<Vec<_>>();
     opcodes.sort_unstable_by_key(|opcode| *opcode as u8);
     for opcode in opcodes {
-        let byte = opcode as u8;
-        for value in [byte]
-            .into_iter()
-            .chain(format!("{opcode:?}").bytes())
-            .chain([0, opcode.operand_shape() as u8])
-        {
+        for value in [opcode as u8, opcode.operand_shape() as u8] {
             hash ^= u64::from(value);
             hash = hash.wrapping_mul(PRIME);
         }

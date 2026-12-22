@@ -4,7 +4,7 @@ use insta::assert_snapshot;
 use monty::{Dump, MontyRun, RunProgress, Session, SessionRef, dump};
 use monty_types::{
     CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid, PrintWriter, ResourceTracker,
-    unstable::{self, MontyNode},
+    unstable::{self, ClassEq, ClassHash, MontyNode},
 };
 
 /// Test we can reuse exec without borrow checker issues.
@@ -56,6 +56,24 @@ fn test_get_interned_string() {
     assert_eq!(int_value, "foobar");
 }
 
+#[test]
+fn memory_io_truncate_uses_index_sized_range() {
+    for code in [
+        "from io import BytesIO\nBytesIO(b'x').truncate(2**31)",
+        "from io import StringIO\nStringIO('x').truncate(2**31)",
+    ] {
+        let mut runner = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+        let result = runner.run_no_limits(vec![]);
+        if isize::BITS == 32 {
+            let error = result.unwrap_err();
+            assert_eq!(error.exc_type(), ExcType::OverflowError);
+            assert_eq!(error.message(), Some("cannot fit 'int' into an index-sized integer"));
+        } else {
+            assert_eq!(result.unwrap(), MontyObject::int(1 << 31));
+        }
+    }
+}
+
 /// Replacement fields are synchronous, so an OS-backed attribute cannot yield
 /// to the host and must fail before the call escapes the formatter.
 #[test]
@@ -103,28 +121,6 @@ fn class_instance_method_call_in_standard_mode_errors() {
     );
 }
 
-/// Test that subscript augmented matrix multiplication reports the dedicated
-/// unsupported-operation compile error.
-///
-/// CPython supports `@=` syntax, so the comparative Python test-case suite
-/// cannot cover Monty's current compile-time rejection of this operator. Keep
-/// this as a Rust-side regression test until augmented matrix multiplication
-/// is supported; ordinary `@` already dispatches user slots.
-#[test]
-fn subscript_augassign_matmul_reports_not_supported() {
-    let err = MontyRun::new(
-        "d = {'x': 1}\nd['x'] @= 2".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Traceback (most recent call last):\n  File \"test.py\", line 2\n    d['x'] @= 2\n    ~~~~~~\nSyntaxError: matrix multiplication augmented assignment (@=) is not yet supported"
-    );
-}
-
 /// Multiline traceback previews dedent by the common leading-whitespace
 /// *prefix* of the displayed lines; with mixed tab/space indentation there is
 /// no common prefix, so lines keep their original indentation (matching
@@ -168,6 +164,26 @@ fn external_function_as_init_raises_not_implemented() {
         ~~~~~
     NotImplementedError: external function 'ext_fn' cannot suspend in this synchronous context
     "#);
+}
+
+#[test]
+fn mismatched_progress_accessor_discards_the_suspended_stack() {
+    let runner = MontyRun::new(
+        "([1], ext_fn())".to_owned(),
+        "test.py",
+        vec!["ext_fn".to_owned()],
+        CompileOptions::default(),
+    )
+    .unwrap();
+    let progress = runner
+        .start(
+            vec![MontyObject::function("ext_fn".to_owned(), None)],
+            ResourceTracker::default(),
+            PrintWriter::Stdout,
+        )
+        .unwrap();
+    assert!(matches!(progress, RunProgress::FunctionCall(_)));
+    assert!(progress.into_complete().is_none());
 }
 
 /// `functools.reduce` runs its callback from a frozen Python frame, allowing
@@ -324,20 +340,32 @@ fn external_function_in_deepcopy_raises_not_implemented() {
     "#);
 }
 
-/// `for` still requires synchronous advancement, so an external call in
-/// `__next__` raises at that call site rather than suspending the loop.
+/// A loop can suspend inside `__next__`; host errors retain both user traceback frames.
 #[test]
-fn external_function_in_next_raises_not_implemented() {
+fn external_function_in_next_suspends() {
     let code = "class Foo:\n    def __iter__(self):\n        return self\n\n    def __next__(self):\n        return ext_fn()\n\nfor _x in Foo():\n    pass";
-    let mut ex = MontyRun::new(
+    let runner = MontyRun::new(
         code.to_owned(),
         "test.py",
         vec!["ext_fn".to_owned()],
         CompileOptions::default(),
     )
     .unwrap();
-    let err = ex
-        .run_no_limits(vec![MontyObject::function("ext_fn".to_owned(), None)])
+    let progress = runner
+        .start(
+            vec![MontyObject::function("ext_fn", None)],
+            ResourceTracker::default(),
+            PrintWriter::Disabled,
+        )
+        .unwrap();
+    let RunProgress::FunctionCall(call) = progress else {
+        panic!("expected iterator callback")
+    };
+    let err = call
+        .resume(
+            ExtFunctionResult::Error(MontyException::new(ExcType::ValueError, Some("host failed".to_owned()))),
+            PrintWriter::Disabled,
+        )
         .unwrap_err();
     assert_snapshot!(err.to_string(), @r#"
     Traceback (most recent call last):
@@ -347,8 +375,53 @@ fn external_function_in_next_raises_not_implemented() {
       File "test.py", line 6, in __next__
         return ext_fn()
                ~~~~~~~~
-    NotImplementedError: external function 'ext_fn' cannot suspend in this synchronous context
+    ValueError: host failed
     "#);
+}
+
+/// Native length and truthiness consumers impose a synchronous boundary;
+/// handlers inside the hook and around its caller can both catch the error.
+#[test]
+fn native_truthiness_consumers_cannot_suspend() {
+    for (slot, invocation, fallback) in [
+        ("__len__", "random.Random(0).choices(obj, k=0)", "0"),
+        ("__len__", "any([obj])", "0"),
+        ("__bool__", "all([obj])", "False"),
+    ] {
+        let code = format!(
+            "\
+import random
+
+class Subject:
+    def {slot}(self):
+        if self.catch_inside:
+            try:
+                ext_fn()
+            except NotImplementedError as exc:
+                messages.append(str(exc))
+                return {fallback}
+        return ext_fn()
+messages = []
+obj = Subject()
+obj.catch_inside = True
+{invocation}
+obj.catch_inside = False
+try:
+    {invocation}
+except NotImplementedError as exc:
+    messages.append(str(exc))
+messages"
+        );
+        let mut runner = MontyRun::new(code, "test.py", vec!["ext_fn".to_owned()], CompileOptions::default()).unwrap();
+        let result = runner
+            .run_no_limits(vec![MontyObject::function("ext_fn".to_owned(), None)])
+            .unwrap();
+        let message = "external function 'ext_fn' cannot suspend in this synchronous context".to_owned();
+        assert_eq!(
+            result,
+            MontyObject::list([MontyObject::string(message.clone()), MontyObject::string(message)])
+        );
+    }
 }
 
 /// Iterator acquisition reports both the synchronous consumer and the suspended method in its traceback.
@@ -379,6 +452,7 @@ fn synchronous_sum_acquisition_has_traceback() {
 
 /// Synchronous consumers reject both direct host calls and calls inside Python frames, without
 /// consuming an outer handler or retaining pending arguments after the rejection.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn synchronous_iteration_rejection_restores_state() {
     let code = r#"
@@ -411,19 +485,29 @@ class DirectNext:
     __next__ = functools.partial(ext_fn, ['owned'])
 
 for _ in range(3):
-    assert list(RecoverIter()) == [1, 2]
-    assert list(RecoverNext()) == []
+    assert list._sync(RecoverIter()) == [1, 2]
+    assert list._sync(RecoverNext()) == []
     try:
-        list(FailIter())
+        list._sync(FailIter())
         assert False, 'expected synchronous acquisition to fail'
     except NotImplementedError as exc:
         assert str(exc) == "external function 'ext_fn' cannot suspend in this synchronous context"
     try:
-        list(DirectNext())
+        list._sync(DirectNext())
         assert False, 'expected synchronous advancement to fail'
     except NotImplementedError as exc:
         assert str(exc) == "external function 'ext_fn' cannot suspend in this synchronous context"
-    assert list(RecoverIter()) == [1, 2]
+    for constructor in (map, filter):
+        for callback in (ext_fn, lambda item: ext_fn(item)):
+            source = iter([['owned'], ['remaining']])
+            adapted = constructor(callback, source)
+            try:
+                list._sync(adapted)
+                assert False, 'expected synchronous callback to fail'
+            except NotImplementedError as exc:
+                assert str(exc) == "external function 'ext_fn' cannot suspend in this synchronous context"
+            assert next(source) == ['remaining']
+    assert list._sync(RecoverIter()) == [1, 2]
 42
 "#;
     let mut runner = MontyRun::new(
@@ -442,12 +526,13 @@ for _ in range(3):
 }
 
 /// Rejecting native re-entry after dispatch must pop the unexecuted frame and release its budget.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn synchronous_iteration_reentry_limit_restores_state() {
     let code = r"
 class Recursive:
     def __iter__(self):
-        list(self)
+        list._sync(self)
         return iter([])
 
 class Ordinary:
@@ -456,11 +541,11 @@ class Ordinary:
 
 for _ in range(3):
     try:
-        list(Recursive())
+        list._sync(Recursive())
         assert False, 'expected the native re-entry limit'
     except RecursionError as exc:
         assert str(exc) == 'maximum recursion depth exceeded'
-    assert list(Ordinary()) == [1, 2]
+    assert list._sync(Ordinary()) == [1, 2]
 42
 ";
     let mut runner = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
@@ -564,6 +649,38 @@ fn not_implemented_in_hash_has_traceback() {
     "#);
 }
 
+/// Comparison dunders reject suspension synchronously and leave outer exception handlers usable.
+#[test]
+fn rich_comparison_external_calls_cannot_suspend() {
+    let mut messages = Vec::new();
+    for (method, op) in [
+        ("__eq__", "=="),
+        ("__ne__", "!="),
+        ("__lt__", "<"),
+        ("__le__", "<="),
+        ("__gt__", ">"),
+        ("__ge__", ">="),
+    ] {
+        let code = format!(
+            "class Compare:\n    def {method}(self, other):\n        return ext_fn()\n\
+             try:\n    Compare() {op} 0\nexcept NotImplementedError as exc:\n    message = str(exc)\nmessage"
+        );
+        let mut run = MontyRun::new(code, "test.py", vec!["ext_fn".to_owned()], CompileOptions::default()).unwrap();
+        let result = run
+            .run_no_limits(vec![MontyObject::function("ext_fn".to_owned(), None)])
+            .unwrap();
+        messages.push(result.as_ref().as_str().unwrap().to_owned());
+    }
+    assert_snapshot!(messages.join("\n"), @"
+    external function 'ext_fn' cannot suspend in this synchronous context
+    external function 'ext_fn' cannot suspend in this synchronous context
+    external function 'ext_fn' cannot suspend in this synchronous context
+    external function 'ext_fn' cannot suspend in this synchronous context
+    external function 'ext_fn' cannot suspend in this synchronous context
+    external function 'ext_fn' cannot suspend in this synchronous context
+    ");
+}
+
 /// Synchronous adaptor callbacks report a generic error with the consuming expression in the traceback.
 /// `accumulate` needs two items, since the first is yielded untouched.
 #[test]
@@ -624,19 +741,38 @@ fn external_function_as_itertools_callable_raises_not_implemented() {
     "#);
 }
 
-/// The 3-arg `type()` form rejects a builtin base other than an exception or
-/// `str`, for want of anything to inherit (documented in
-/// `limitations/classes.md`). Kept as a Rust-side test because CPython accepts
-/// the base, so the comparative test-case suite cannot cover the divergence.
+/// Monty classes inherit only from classes, `object`, `type`, `str` and exception classes, so a native base
+/// CPython accepts is a `TypeError` (see `limitations/classes.md`). Kept as a
+/// Rust-side test because the comparative test-case suite cannot cover it.
 #[test]
-fn dynamic_type_with_builtin_base_raises_type_error() {
-    let code = "type('A', (int,), {})";
+fn class_with_native_base_raises_type_error() {
+    for (code, base) in [
+        ("type('A', (int,), {})", "int"),
+        ("class B(bytearray):\n    pass", "bytearray"),
+        ("class E(dict):\n    pass", "dict"),
+    ] {
+        let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+        let err = ex.run_no_limits(vec![]).unwrap_err();
+        assert_eq!(
+            err.message(),
+            Some(
+                format!(
+                    "Monty does not support subclassing '{base}': classes can only inherit from classes defined in \
+                     Python, object, type, str and exception classes"
+                )
+                .as_str()
+            )
+        );
+    }
+}
+
+/// A user class and `object` are valid bases for the 3-arg `type()` form.
+#[test]
+fn dynamic_type_with_user_class_base_succeeds() {
+    let code =
+        "A = type('A', (), {'x': 1})\nB = type('B', (A, object), {'y': 2})\nb = B()\nassert b.x == 1\nassert b.y == 2";
     let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
-    let err = ex.run_no_limits(vec![]).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Traceback (most recent call last):\n  File \"test.py\", line 1, in <module>\n    type('A', (int,), {})\n    ~~~~~~~~~~~~~~~~~~~~~\nTypeError: a class can only inherit from a class defined in the sandbox, a builtin exception or str"
-    );
+    ex.run_no_limits(vec![]).unwrap();
 }
 
 /// A class that inherits `str` may not define `__init__`: its instance is a
@@ -793,6 +929,137 @@ d";
     );
 }
 
+/// A sandbox class exports as a `ClassType` node, never its repr, and shares
+/// that node with its instances whichever of the two is reached first.
+/// The class is named `Evil` only so [`evil_instance`] builds its instance.
+#[test]
+fn output_sandbox_class_shares_node_with_instances() {
+    let class = || MontyObject::class_type("Evil", MontyUuid::from_u128(0xE0), false, false, []);
+    for (code, expected) in [
+        ("Evil", class()),
+        ("(Evil, Evil())", MontyObject::tuple([class(), evil_instance()])),
+        ("(Evil(), Evil)", MontyObject::tuple([evil_instance(), class()])),
+    ] {
+        let code = format!("class Evil:\n    pass\n\n{code}");
+        let mut ex = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let mut result = ex.run_no_limits(vec![]).unwrap();
+        normalize_instance_uuids(&mut result);
+        assert_eq!(result, expected);
+        // Equality is structural, so only the node count shows the class node is shared.
+        assert_eq!(class_rules(result).len(), 1);
+    }
+}
+
+/// Each exported class carries the `==` / `hash` rule the sandbox applies to
+/// its instances, so a host proxy can follow it.
+#[test]
+fn output_class_types_carry_eq_and_hash_rules() {
+    let code = "\
+from dataclasses import dataclass
+
+class Plain:
+    pass
+
+class EqOnly:
+    def __eq__(self, other):
+        return True
+
+class EqHash:
+    def __eq__(self, other):
+        return True
+    def __hash__(self):
+        return 1
+
+class NoHash:
+    __hash__ = None
+
+@dataclass
+class Data:
+    a: int
+    b: int
+
+@dataclass(frozen=True)
+class Frozen:
+    a: int
+
+@dataclass(eq=False)
+class NoEq:
+    a: int
+
+@dataclass
+class OwnHash:
+    a: int
+    def __hash__(self):
+        return 1
+
+@dataclass
+class OwnEq:
+    a: int
+    def __eq__(self, other):
+        return True
+
+(Plain(), EqOnly(), EqHash(), NoHash(), Data(1, 2), Frozen(1), NoEq(1), OwnHash(1), OwnEq(1))";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let result = ex.run_no_limits(vec![]).unwrap();
+    let fields = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        class_rules(result),
+        vec![
+            ("Plain".to_owned(), ClassEq::Identity, ClassHash::Identity),
+            ("EqOnly".to_owned(), ClassEq::Custom, ClassHash::Unhashable),
+            ("EqHash".to_owned(), ClassEq::Custom, ClassHash::Custom),
+            ("NoHash".to_owned(), ClassEq::Identity, ClassHash::Unhashable),
+            (
+                "Data".to_owned(),
+                ClassEq::Fields(fields(&["a", "b"])),
+                ClassHash::Unhashable
+            ),
+            (
+                "Frozen".to_owned(),
+                ClassEq::Fields(fields(&["a"])),
+                ClassHash::Fields(fields(&["a"]))
+            ),
+            ("NoEq".to_owned(), ClassEq::Identity, ClassHash::Identity),
+            ("OwnHash".to_owned(), ClassEq::Fields(fields(&["a"])), ClassHash::Custom),
+            ("OwnEq".to_owned(), ClassEq::Custom, ClassHash::Unhashable),
+        ]
+    );
+}
+
+/// A host class sent in and returned compares by identity: the sandbox never
+/// learns how the host's class compares.
+#[test]
+fn output_host_class_type_compares_by_identity() {
+    let instance = MontyObject::class_instance(
+        MontyObject::class_type("Point", MontyUuid::from_u128(1), true, true, []),
+        MontyUuid::from_u128(2),
+        [],
+    );
+    let mut ex = MontyRun::new(
+        "p".to_owned(),
+        "test.py",
+        vec!["p".to_owned()],
+        CompileOptions::default(),
+    )
+    .unwrap();
+    let result = ex.run_no_limits(vec![instance]).unwrap();
+    assert_eq!(
+        class_rules(result),
+        vec![("Point".to_owned(), ClassEq::Identity, ClassHash::Identity)]
+    );
+}
+
+/// The name and `==` / `hash` rules of every class node in `obj`, in graph order.
+fn class_rules(obj: MontyObject) -> Vec<(String, ClassEq, ClassHash)> {
+    let (graph, _) = unstable::into_graph_parts(obj);
+    (graph.nodes().iter())
+        .filter_map(|node| match node {
+            MontyNode::ClassType(class) => Some((class.name.clone(), class.eq.clone(), class.hash.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A `groupby` key comparison that steps the same `groupby` and consumes the
 /// pair it was comparing must not leave the skip loop with nothing to open a
 /// group from.
@@ -890,4 +1157,28 @@ fn compile_refuses_arguments_monty_does_not_model() {
         let err = ex.run_no_limits(vec![]).unwrap_err();
         assert!(err.to_string().ends_with(message), "{call}: {err}");
     }
+}
+
+#[test]
+fn function_introspection_attributes() {
+    let code = r"
+def outer():
+    x = 10
+    def inner():
+        return x
+    return inner
+
+fn = outer()
+class C:
+    def meth(self):
+        pass
+c = C()
+(fn.__name__, fn.__qualname__, fn.__doc__, fn.__module__, c.meth.__name__, c.meth.__qualname__)
+";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let res = ex.run_no_limits(vec![]).unwrap();
+    assert_eq!(
+        res.py_repr(),
+        "('inner', 'outer.<locals>.inner', None, '__main__', 'meth', 'C.meth')"
+    );
 }

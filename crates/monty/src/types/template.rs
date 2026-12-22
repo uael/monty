@@ -15,8 +15,12 @@ use crate::{
     hash::{HashValue, identity_hash},
     heap::{HeapData, HeapId, HeapItem, HeapObjectRead},
     intern::StaticStrings,
-    types::{LazyHeapSet, PyTrait, TupleIterator, Type, allocate_tuple, str::allocate_string, tuple::TupleVec},
-    value::{EitherStr, Value},
+    types::{
+        LazyHeapSet, PyTrait, Tuple, TupleIterator, Type, TypeRef,
+        str::{PyStr, allocate_string_on_heap},
+        tuple::TupleVec,
+    },
+    value::Value,
 };
 
 /// PEP 750 `string.templatelib.Template`: the value of a `t"..."` literal.
@@ -57,7 +61,7 @@ pub(crate) fn allocate_template(strings: Value, interpolations: Value, vm: &mut 
         let string_items = tuple_items(&strings, vm);
         for item in string_items {
             assert!(
-                item.try_to_str(vm).is_ok(),
+                item.try_as_str(vm).is_ok(),
                 "Template.strings must hold only str values, got {}",
                 item.py_type_name(vm)
             );
@@ -113,10 +117,10 @@ pub(crate) fn template_init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value
     let mut interpolations = TupleVec::new();
     let mut text = String::new();
     for arg in positional {
-        if let Ok(part) = arg.try_to_str(vm) {
+        if let Ok(part) = arg.try_as_str(vm) {
             text.push_str(part);
         } else if matches!(arg, Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::Interpolation(_))) {
-            strings.push(allocate_string(mem::take(&mut text), vm.heap));
+            strings.push(allocate_string_on_heap(mem::take(&mut text), vm.heap));
             interpolations.push(arg.clone_with_heap(vm.heap));
         } else {
             let got = arg.py_type_name(vm).into_owned();
@@ -128,9 +132,9 @@ pub(crate) fn template_init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value
             )));
         }
     }
-    strings.push(allocate_string(text, vm.heap));
-    let strings = allocate_tuple(strings, vm.heap);
-    let interpolations = allocate_tuple(interpolations, vm.heap);
+    strings.push(allocate_string_on_heap(text, vm.heap));
+    let strings = Tuple::allocate(strings, vm.heap);
+    let interpolations = Tuple::allocate(interpolations, vm.heap);
     Ok(allocate_template(strings, interpolations, vm))
 }
 
@@ -171,15 +175,15 @@ pub(crate) fn interpolation_init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<
             field.py_type_name(vm)
         ))
     };
-    let error = if fields[1].try_to_str(vm).is_err() {
+    let error = if fields[1].try_as_str(vm).is_err() {
         Some(refused("expression", &fields[1], vm))
-    } else if !matches!(fields[2], Value::None) && fields[2].try_to_str(vm).is_err() {
+    } else if !matches!(fields[2], Value::None) && fields[2].try_as_str(vm).is_err() {
         Some(refused("conversion", &fields[2], vm))
-    } else if !matches!(fields[2], Value::None) && !matches!(fields[2].try_to_str(vm), Ok("s" | "r" | "a")) {
+    } else if !matches!(fields[2], Value::None) && !matches!(fields[2].try_as_str(vm), Ok("s" | "r" | "a")) {
         Some(ExcType::value_error(
             "Interpolation() argument 'conversion' must be one of 's', 'a' or 'r'",
         ))
-    } else if fields[3].try_to_str(vm).is_err() {
+    } else if fields[3].try_as_str(vm).is_err() {
         Some(refused("format_spec", &fields[3], vm))
     } else {
         None
@@ -209,15 +213,8 @@ impl Interpolation {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, Template> {
-    fn py_type(&self, _vm: &VM<'h>) -> Type {
-        Type::Template
-    }
-
-    fn py_len(&self, _vm: &VM<'h>) -> Option<usize> {
-        // CPython raises `TypeError: object of type
-        // 'string.templatelib.Template' has no len()`; the counts are reached
-        // through `.strings` / `.interpolations` instead.
-        None
+    fn py_type(&self, _vm: &VM<'h>) -> TypeRef {
+        Type::Template.into()
     }
 
     fn py_eq_impl(&self, _other: &Value, _vm: &mut VM<'h>) -> RunResult<Option<bool>> {
@@ -251,9 +248,9 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Template> {
         Ok(f.write_char(')')?)
     }
 
-    fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
+    fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
         // Fast path: interned names match by id, with no string comparison.
-        if let Some(ss) = attr.static_string(vm.interns) {
+        if let Some(ss) = attr.static_string(vm) {
             return Ok(match ss {
                 StaticStrings::Strings => Some(self.get(vm.heap).strings.clone_with_heap(vm.heap)),
                 StaticStrings::Interpolations => Some(self.get(vm.heap).interpolations.clone_with_heap(vm.heap)),
@@ -263,7 +260,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Template> {
             .map(CallResult::Value));
         }
         // Slow path: a name built at runtime (`getattr(t, 'val' + 'ues')`) is a heap str.
-        Ok(match attr.as_str(vm.interns) {
+        Ok(match attr.as_str(vm) {
             "strings" => Some(self.get(vm.heap).strings.clone_with_heap(vm.heap)),
             "interpolations" => Some(self.get(vm.heap).interpolations.clone_with_heap(vm.heap)),
             "values" => Some(self.interpolation_values(vm)),
@@ -304,7 +301,7 @@ impl<'h> HeapObjectRead<'h, Template> {
             };
             values.push(interpolation.value.clone_with_heap(vm.heap));
         }
-        allocate_tuple(values, vm.heap)
+        Tuple::allocate(values, vm.heap)
     }
 
     /// Builds the tuple `__iter__` walks: strings and interpolations interleaved,
@@ -319,7 +316,7 @@ impl<'h> HeapObjectRead<'h, Template> {
         let mut items = TupleVec::with_capacity(strings.len() + interpolations.len());
         for (index, string) in strings.iter().enumerate() {
             // `allocate_template` validated these as `str`, so a failure is a Monty bug.
-            let text = string.try_to_str(vm).expect("Template.strings holds only str values");
+            let text = string.try_as_str(vm).expect("Template.strings holds only str values");
             if !text.is_empty() {
                 items.push(string.clone_with_heap(vm.heap));
             }
@@ -327,7 +324,7 @@ impl<'h> HeapObjectRead<'h, Template> {
                 items.push(interpolation.clone_with_heap(vm.heap));
             }
         }
-        allocate_tuple(items, vm.heap)
+        Tuple::allocate(items, vm.heap)
     }
 }
 
@@ -339,12 +336,8 @@ impl HeapItem for Template {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, Interpolation> {
-    fn py_type(&self, _vm: &VM<'h>) -> Type {
-        Type::Interpolation
-    }
-
-    fn py_len(&self, _vm: &VM<'h>) -> Option<usize> {
-        None
+    fn py_type(&self, _vm: &VM<'h>) -> TypeRef {
+        Type::Interpolation.into()
     }
 
     fn py_eq_impl(&self, _other: &Value, _vm: &mut VM<'h>) -> RunResult<Option<bool>> {
@@ -382,9 +375,9 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Interpolation> {
         Ok(f.write_char(')')?)
     }
 
-    fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
+    fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
         // Fast path: interned names match by id, with no string comparison.
-        if let Some(ss) = attr.static_string(vm.interns) {
+        if let Some(ss) = attr.static_string(vm) {
             let this = self.get(vm.heap);
             return Ok(match ss {
                 StaticStrings::Value => Some(this.value.clone_with_heap(vm.heap)),
@@ -396,7 +389,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Interpolation> {
             .map(CallResult::Value));
         }
         // Slow path: a name built at runtime is a heap str.
-        let name = attr.as_str(vm.interns);
+        let name = attr.as_str(vm);
         let this = self.get(vm.heap);
         Ok(match name {
             "value" => Some(this.value.clone_with_heap(vm.heap)),

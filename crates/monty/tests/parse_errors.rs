@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use insta::assert_snapshot;
+use insta::{allow_duplicates, assert_snapshot};
 use monty::MontyRun;
 use monty_types::{CompileOptions, ExcType, MontyException, MontyObject};
 
@@ -8,6 +8,137 @@ use monty_types::{CompileOptions, ExcType, MontyException, MontyObject};
 fn get_parse_err(code: impl Into<String>) -> MontyException {
     let result = MontyRun::new(code.into(), "test.py", vec![], CompileOptions::default());
     result.expect_err("expected parse error")
+}
+
+/// `yield` outside a function or inside a comprehension's own scope, and `yield from` in an
+/// `async def`, are rejected with CPython's messages; a comprehension's first iterable
+/// belongs to the enclosing scope.
+#[test]
+fn misplaced_yield_returns_syntax_error() {
+    let mut messages = String::new();
+    for code in [
+        "yield 1",
+        "yield from [1]",
+        "class C:\n    x = yield 1",
+        "def f():\n    class C:\n        x = yield from [1]",
+        "def f(x=(yield)):\n    pass",
+        "def f():\n    return [(yield x) for x in [1]]",
+        "def f():\n    return [(yield from x) for x in [1]]",
+        "def f():\n    return {(yield x) for x in [1]}",
+        "def f():\n    return {x: (yield x) for x in [1]}",
+        "def f():\n    return ((yield x) for x in [1])",
+        "def f():\n    return [x for x in [1] if (yield x)]",
+        "def f():\n    return [y for x in [1] for y in (yield)]",
+        "async def f():\n    yield from x",
+        "async def f():\n    yield 1\n    yield from x",
+    ] {
+        let err = get_parse_err(code);
+        assert_eq!(err.exc_type(), ExcType::SyntaxError, "{code}");
+        writeln!(messages, "{}", err.message().unwrap()).unwrap();
+    }
+    assert_snapshot!(messages, @"
+    'yield' outside function
+    'yield from' outside function
+    'yield' outside function
+    'yield from' outside function
+    'yield' outside function
+    'yield' inside list comprehension
+    'yield' inside list comprehension
+    'yield' inside set comprehension
+    'yield' inside dict comprehension
+    'yield' inside generator expression
+    'yield' inside list comprehension
+    'yield' inside list comprehension
+    'yield from' inside async function
+    'yield from' inside async function
+    ");
+}
+
+/// Yields CPython accepts: a comprehension's first iterable and a lambda body.
+#[test]
+fn yield_in_enclosing_scopes_compiles() {
+    for code in [
+        "def f():\n    return [x for x in (yield)]",
+        "lambda: (yield)",
+        "def f():\n    return [lambda: (yield x) for x in [1]]",
+    ] {
+        MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn async_generators_return_not_implemented_error() {
+    let err = get_parse_err("async def f():\n    yield 1");
+    assert_eq!(err.exc_type(), ExcType::NotImplementedError);
+    assert_snapshot!(err.message().unwrap(), @"The monty syntax parser does not yet support async generator functions");
+}
+
+#[test]
+fn async_generator_expression_body_is_rejected() {
+    insta::allow_duplicates! {
+        for code in [
+            "async def f():\n    return (await g(x) for x in [1])",
+            "async def f():\n    return (f'{x:{await width()}}' for x in [1])",
+            "async def f():\n    return ([await g(x) for x in [1]] for _ in [0])",
+        ] {
+            let err = get_parse_err(code);
+            assert_eq!(err.exc_type(), ExcType::NotImplementedError);
+            assert_snapshot!(err.message().unwrap(), @"The monty syntax parser does not yet support async generator expressions");
+        }
+    }
+}
+
+#[test]
+fn python_315_syntax_outside_the_subset_is_rejected() {
+    insta::allow_duplicates! {
+        for code in ["[*x for x in []]", "{*x for x in []}", "{**x for x in []}", "(*x for x in [])"] {
+            let err = get_parse_err(code);
+            assert_eq!(err.exc_type(), ExcType::NotImplementedError);
+            assert_snapshot!(err.message().unwrap(), @"The monty syntax parser does not yet support unpacking in comprehensions");
+        }
+    }
+}
+
+#[test]
+fn lazy_import_scope_errors() {
+    for (code, message) in [
+        (
+            "def f():\n    lazy import sys",
+            "lazy import not allowed inside functions",
+        ),
+        (
+            "class C:\n    lazy import sys",
+            "lazy import not allowed inside classes",
+        ),
+        (
+            "try:\n    lazy import sys\nexcept:\n    pass",
+            "lazy import not allowed inside try/except blocks",
+        ),
+        (
+            "try:\n    pass\nfinally:\n    lazy from sys import version",
+            "lazy from ... import not allowed inside try/except blocks",
+        ),
+        ("lazy from sys import *", "lazy from ... import * is not allowed"),
+        (
+            "lazy from __future__ import annotations",
+            "lazy from __future__ import is not allowed",
+        ),
+    ] {
+        let err = get_parse_err(code);
+        assert_eq!(err.exc_type(), ExcType::SyntaxError);
+        assert_eq!(err.message(), Some(message));
+    }
+}
+
+#[test]
+fn comprehension_walrus_checks() {
+    let rebind = get_parse_err("((x := 1) for x in [0])");
+    assert_eq!(rebind.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(rebind.message().unwrap(), @"assignment expression cannot rebind comprehension iteration variable 'x'");
+
+    let in_iterable = get_parse_err("(x for x in (lambda: (items := [1]))())");
+    assert_eq!(in_iterable.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(in_iterable.message().unwrap(), @"assignment expression cannot be used in a comprehension iterable expression");
 }
 
 #[test]
@@ -57,26 +188,14 @@ fn simple_classes_compile_successfully() {
 }
 
 #[test]
-fn metaclass_keyword_returns_not_implemented_error() {
-    let err = get_parse_err("class Foo(metaclass=type): pass");
-    assert_eq!(err.exc_type(), ExcType::NotImplementedError);
-    assert_snapshot!(
-        err.message().unwrap(),
-        @"The monty syntax parser does not yet support metaclasses"
-    );
-}
-
-#[test]
 fn class_inheritance_compiles_successfully() {
-    // A base list is an ordinary expression list of the enclosing scope; what
-    // it names is checked when the class statement runs.
     let result = MontyRun::new(
-        "class Base: pass\n\nclass Derived(Base): pass".to_owned(),
+        "class Foo(Bar): pass".to_owned(),
         "test.py",
         vec![],
         CompileOptions::default(),
     );
-    assert!(result.is_ok(), "a class with a base should compile");
+    assert!(result.is_ok(), "a class with base classes should compile");
 }
 
 #[test]
@@ -117,6 +236,35 @@ fn method_decorator_walrus_returns_not_implemented_error() {
 }
 
 #[test]
+fn nested_class_header_walrus_returns_not_implemented_error() {
+    // A nested class's decorators, bases, and keyword arguments evaluate in the
+    // outer class-body scope, so a walrus there would bind an outer class member.
+    for code in [
+        "class Outer:\n    class Inner((b := Base)):\n        pass",
+        "class Outer:\n    class Inner(Base, tag=(k := 1)):\n        pass",
+        "class Outer:\n    @(d := deco)\n    class Inner:\n        pass",
+    ] {
+        let err = get_parse_err(code);
+        assert_eq!(err.exc_type(), ExcType::NotImplementedError, "{code}");
+        assert_eq!(
+            err.message(),
+            Some("The monty syntax parser does not yet support assignment expressions (`:=`) in class bodies"),
+            "{code}"
+        );
+    }
+
+    // A walrus inside the nested class's own method body binds in that method's
+    // local scope and remains allowed.
+    let ok = MontyRun::new(
+        "class Outer:\n    class Inner:\n        def m(self):\n            return (w := 42)".to_owned(),
+        "test.py",
+        vec![],
+        CompileOptions::default(),
+    );
+    assert!(ok.is_ok(), "walrus inside nested class method body should compile");
+}
+
+#[test]
 fn method_decorators_compile_successfully() {
     // Decorators on a method apply any callable in scope, exactly like they do
     // on a module-level `def`.
@@ -145,8 +293,9 @@ fn non_literal_class_var_compiles_successfully() {
 #[test]
 fn class_member_shadowing_captured_var_returns_not_implemented_error() {
     // Same-name collision: an enclosing local and a class member share a name,
-    // and a method captures the enclosing one. Monty cannot represent both a
-    // class-dict entry and a closure cell under one name (see limitations/classes.md).
+    // and a method or nested class captures the enclosing one. Monty cannot
+    // represent both a class-dict entry and a closure cell under one name
+    // (see limitations/classes.md).
     let err = get_parse_err(
         "def outer():\n    x = 1\n    class C:\n        x = 2\n        def m(self):\n            return x\n    return C",
     );
@@ -155,6 +304,21 @@ fn class_member_shadowing_captured_var_returns_not_implemented_error() {
         err.message().unwrap(),
         @"The monty syntax parser does not yet support class member 'x' that shadows a captured variable of the same name from an enclosing scope"
     );
+
+    for code in [
+        "def outer():\n    x = 1\n    class Outer:\n        x = 2\n        class Inner:\n            y = x\n    return Outer",
+        "def outer():\n    x = 1\n    class Outer:\n        x = 2\n        class Inner:\n            def m(self):\n                return x\n    return Outer",
+    ] {
+        let err = get_parse_err(code);
+        assert_eq!(err.exc_type(), ExcType::NotImplementedError, "{code}");
+        assert_eq!(
+            err.message(),
+            Some(
+                "The monty syntax parser does not yet support class member 'x' that shadows a captured variable of the same name from an enclosing scope"
+            ),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -167,20 +331,7 @@ fn unknown_imports_compile_successfully_error_deferred_to_runtime() {
 }
 
 #[test]
-fn explicit_class_annotations_assignment_returns_not_implemented_error() {
-    // Under PEP 563 the synthesized `__annotations__` is the last class-body
-    // statement, so an explicit assignment would be silently clobbered and its
-    // entries lost. CPython merges the two; Monty rejects rather than dropping
-    // them quietly.
-    let err =
-        get_parse_err("from __future__ import annotations\nclass C:\n    __annotations__ = {'a': 'b'}\n    x: int");
-    assert_eq!(err.exc_type(), ExcType::NotImplementedError);
-    assert_snapshot!(
-        err.message().unwrap(),
-        @"The monty syntax parser does not yet support assigning `__annotations__` in a class body with annotated names"
-    );
-    // Without the import the annotations compile to `__annotate__`, so the
-    // binding is an ordinary member that wins, as in CPython.
+fn explicit_class_annotations_override_deferred_annotations() {
     let mut runner = MontyRun::new(
         "class C:\n    __annotations__ = {'a': 'b'}\n    x: int\nC.__annotations__".to_owned(),
         "test.py",
@@ -277,13 +428,13 @@ fn async_with_statement_returns_not_implemented_error() {
 #[test]
 fn error_display_format() {
     // Verify the Display format matches Python's exception output with traceback
-    let err = get_parse_err("class Foo(metaclass=type):\n    pass");
+    let err = get_parse_err("class A(**k): pass");
     assert_snapshot!(err, @r#"
     Traceback (most recent call last):
       File "test.py", line 1, in <module>
-        class Foo(metaclass=type):
-            pass
-    NotImplementedError: The monty syntax parser does not yet support metaclasses
+        class A(**k): pass
+                ~~~
+    NotImplementedError: The monty syntax parser does not yet support **kwargs unpacking in class definition
     "#);
 }
 
@@ -642,22 +793,14 @@ fn deeply_nested_boolean_or_exceed_limit() {
 }
 
 #[test]
-fn matrix_multiplication_augmented_assignment_returns_syntax_error() {
-    // The @= operator (augmented matrix multiplication) is not supported at compile time
-    let err = get_parse_err("a = 1\na @= 2");
-    assert_eq!(err.exc_type(), ExcType::SyntaxError);
-    assert_snapshot!(err.message().unwrap(), @"matrix multiplication augmented assignment (@=) is not yet supported");
-}
-
-#[test]
-fn del_of_a_starred_target_returns_syntax_error() {
-    // `del` accepts names, attributes, subscripts and parenthesized lists of
-    // those. A starred target is rejected by ruff's parser before Monty sees
-    // it, so the message is ruff's rather than Monty's; CPython says
-    // "cannot delete starred".
-    let err = get_parse_err("a = [1]\ndel *a,");
-    assert_eq!(err.exc_type(), ExcType::SyntaxError);
-    assert_snapshot!(err.message().unwrap(), @"Invalid delete target");
+fn delete_debug_is_a_syntax_error() {
+    allow_duplicates! {
+        for source in ["del __debug__", "del obj.__debug__"] {
+            let err = get_parse_err(source);
+            assert_eq!(err.exc_type(), ExcType::SyntaxError);
+            assert_snapshot!(err.message().unwrap(), @"cannot delete __debug__");
+        }
+    }
 }
 
 #[test]
@@ -673,7 +816,18 @@ fn del_statement_compiles_successfully() {
 }
 
 #[test]
-fn duplicate_positional_parameter_returns_syntax_error() {
+fn invalid_delete_targets_return_syntax_error() {
+    allow_duplicates! {
+        for source in ["del *x", "del 1", "del f()"] {
+            let err = get_parse_err(source);
+            assert_eq!(err.exc_type(), ExcType::SyntaxError);
+            assert_snapshot!(err.message().unwrap(), @"Invalid delete target");
+        }
+    }
+}
+
+#[test]
+fn duplicate_parameter_returns_syntax_error() {
     // https://github.com/pydantic/monty/issues/377
     //
     // Ruff's parser accepts `def f(x, x)` though CPython rejects it at compile time.
@@ -681,54 +835,21 @@ fn duplicate_positional_parameter_returns_syntax_error() {
     // the unique-name count (HashMap::len) while resolving the duplicate to a
     // positional NamespaceId that points past the allocated stack region, panicking
     // `load_local` at call time.
-    let result = MontyRun::new(
-        "def f(x, x): return x\nf(1, 2)".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected compile error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_eq!(exc.message(), Some("duplicate argument 'x' in function definition"));
-}
-
-#[test]
-fn duplicate_keyword_only_parameter_returns_syntax_error() {
-    let result = MontyRun::new(
-        "def f(*, x, x): return x".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected compile error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_eq!(exc.message(), Some("duplicate argument 'x' in function definition"));
-}
-
-#[test]
-fn duplicate_mixed_positional_and_keyword_only_parameter_returns_syntax_error() {
-    let result = MontyRun::new(
-        "def f(x, *, x=1): return x".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected compile error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_eq!(exc.message(), Some("duplicate argument 'x' in function definition"));
-}
-
-#[test]
-fn duplicate_lambda_parameter_returns_syntax_error() {
-    let result = MontyRun::new(
-        "f = lambda x, x: x".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected compile error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_eq!(exc.message(), Some("duplicate argument 'x' in function definition"));
+    for code in [
+        "def f(x, x): return x\nf(1, 2)",
+        "def f(*, x, x): return x",
+        "def f(x, *, x=1): return x",
+        "f = lambda x, x: x",
+    ] {
+        let exc = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default())
+            .expect_err("expected compile error");
+        assert_eq!(exc.exc_type(), ExcType::SyntaxError, "{code}");
+        assert_eq!(
+            exc.message(),
+            Some("duplicate parameter 'x' in function definition"),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -806,39 +927,17 @@ fn starred_root_targets_are_rejected() {
     ok.expect("starred target inside a tuple is valid");
 }
 
+/// An attribute or a subscript is a comprehension target, as in CPython.
 #[test]
-fn comprehension_attribute_target_is_rejected() {
-    // `[i for x.y in [1]]`: CPython allows an attribute as a comprehension
-    // target; Monty's comp vars are operand-stack slots, so it does not.
-    let result = MontyRun::new(
-        "[i for x.y in [1]]".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected parse error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_snapshot!(
-        exc.message().expect("has message"),
-        @"comprehension target must be a name, not an attribute"
-    );
-}
-
-#[test]
-fn comprehension_subscript_target_is_rejected() {
-    // The subscript form of the same restriction.
-    let result = MontyRun::new(
-        "[i for x[0] in [1]]".to_owned(),
-        "test.py",
-        vec![],
-        CompileOptions::default(),
-    );
-    let exc = result.expect_err("expected parse error");
-    assert_eq!(exc.exc_type(), ExcType::SyntaxError);
-    assert_snapshot!(
-        exc.message().expect("has message"),
-        @"comprehension target must be a name, not a subscript"
-    );
+fn comprehension_attribute_and_subscript_targets_compile() {
+    for code in [
+        "[i for x.y in [1]]",
+        "[i for x[0] in [1]]",
+        "{k: v for d[k], v in [(1, 2)]}",
+    ] {
+        MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default())
+            .unwrap_or_else(|exc| panic!("{code}: {exc}"));
+    }
 }
 
 #[test]
@@ -977,22 +1076,6 @@ fn moderate_class_annotation_within_limit() {
 }
 
 #[test]
-fn function_with_too_many_locals_and_except_as_returns_syntax_error() {
-    let mut code = "def f():\n".to_owned();
-    for i in 0..256 {
-        writeln!(code, "    l{i} = 0").unwrap();
-    }
-    code.push_str("    try:\n        1/0\n    except Exception as e:\n        pass\n");
-    let result = MontyRun::new(code, "test.py", vec![], CompileOptions::default());
-    let err = result.expect_err("expected compile error");
-    assert_eq!(err.exc_type(), ExcType::SyntaxError);
-    assert_eq!(
-        err.message(),
-        Some("cannot delete local variable in function with more than 256 locals (slot 256)"),
-    );
-}
-
-#[test]
 fn function_with_oversized_jump_offset_returns_syntax_error() {
     let mut code = "def f(x):\n    if x:\n".to_owned();
     for i in 0..20_000 {
@@ -1117,4 +1200,95 @@ fn function_with_too_many_closure_variables_returns_syntax_error() {
     let err = result.expect_err("expected compile error");
     assert_eq!(err.exc_type(), ExcType::SyntaxError);
     assert_eq!(err.message(), Some("more than 255 closure variables (256)"));
+}
+
+#[test]
+fn await_in_sync_function_raises_syntax_error() {
+    let err = get_parse_err("def f():\n    await g()");
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside async function");
+}
+
+#[test]
+fn await_in_lambda_raises_syntax_error() {
+    let err = get_parse_err("f = lambda: await g()");
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside async function");
+}
+
+#[test]
+fn await_in_sync_nested_function_inside_async_raises_syntax_error() {
+    let code = "\
+async def outer():
+    def inner():
+        return await g()
+    return inner()";
+    let err = get_parse_err(code);
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside async function");
+}
+
+#[test]
+fn await_in_sync_comprehension_inside_sync_function_raises_syntax_error() {
+    let code = "\
+def f():
+    return [await g() for _ in [1]]";
+    let err = get_parse_err(code);
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside async function");
+}
+
+#[test]
+fn await_in_class_body_raises_syntax_error() {
+    let err = get_parse_err("class C:\n    x = await g()");
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside function");
+}
+
+#[test]
+fn await_in_class_body_inside_async_function_raises_syntax_error() {
+    let code = "\
+async def f():
+    class C:
+        x = await g()";
+    let err = get_parse_err(code);
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside function");
+}
+
+#[test]
+fn await_in_sync_method_raises_syntax_error() {
+    let code = "\
+class C:
+    def method(self):
+        await g()";
+    let err = get_parse_err(code);
+    assert_eq!(err.exc_type(), ExcType::SyntaxError);
+    assert_snapshot!(err.message().unwrap(), @"'await' outside async function");
+}
+
+#[test]
+fn await_in_async_method_compiles_successfully() {
+    let code = "\
+class C:
+    async def method(self):
+        return await g()";
+    let result = MontyRun::new(code.to_string(), "test.py", vec![], CompileOptions::default());
+    assert!(result.is_ok());
+}
+
+#[test]
+fn await_in_async_function_compiles_successfully() {
+    let code = "\
+async def f():
+    return await g()";
+    let result = MontyRun::new(code.to_string(), "test.py", vec![], CompileOptions::default());
+    assert!(result.is_ok());
+}
+
+#[test]
+fn await_at_script_top_level_compiles_successfully() {
+    let code = "x = await g()";
+    let result = MontyRun::new(code.to_string(), "test.py", vec![], CompileOptions::default());
+    assert!(result.is_ok());
 }

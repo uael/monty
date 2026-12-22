@@ -5,26 +5,16 @@
 //! copy. See `limitations/contextvars.md` and [`crate::types::contextvar`].
 
 use crate::{
-    builtins::Builtins,
     bytecode::VM,
-    heap::HeapId,
     intern::StaticStrings,
-    types::{BuiltinType, Module},
+    types::{Module, Type},
     value::Value,
 };
 
-/// Creates the `contextvars` module and allocates it on the heap.
-pub fn create_module(vm: &mut VM<'_>) -> HeapId {
+/// Creates the `contextvars` module.
+pub fn create_module(vm: &mut VM<'_>) -> Module {
     let mut module = Module::new(StaticStrings::Contextvars, vm.interns);
-    module.set_attr(
-        StaticStrings::ContextVar,
-        Value::Builtin(Builtins::Type(BuiltinType::ContextVar)),
-        vm,
-    );
-    module.set_attr(
-        StaticStrings::Token,
-        Value::Builtin(Builtins::Type(BuiltinType::ContextVarToken)),
-        vm,
-    );
-    vm.heap.allocate_as(module).into_id()
+    module.set_attr(StaticStrings::ContextVar, Value::from(Type::ContextVar), vm);
+    module.set_attr(StaticStrings::Token, Value::from(Type::ContextVarToken), vm);
+    module
 }

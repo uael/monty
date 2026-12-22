@@ -2,58 +2,33 @@
 
 `deque`, `namedtuple`, `defaultdict`, and `Counter` are implemented and
 feature-complete against CPython 3.14 apart from the divergences below. The
-exact supported surface is pinned by the custom typeshed stub
-(`crates/monty-typeshed/custom/collections/__init__.pyi`) and
+exact supported surface is pinned by the narrowed typeshed stub and
 `crates/monty/tests/collections.rs`. `defaultdict` and `Counter` are exposed as
 the type objects themselves (like `deque`), so `type(d) is defaultdict` and
 `isinstance(c, Counter)` hold.
 
 ## Not implemented
 
-`OrderedDict`, `ChainMap`, `UserDict`, `UserList` and `UserString`. Importing
-one raises
+`OrderedDict`, `ChainMap`, `UserDict`, `UserList` and `UserString`. Importing one raises
 `ImportError: cannot import name 'OrderedDict' from 'collections' (unknown location)` (or `AttributeError`
-as an attribute). The narrowed typeshed stub makes
-`from collections import OrderedDict` a type error too, rather than something
-that type-checks and then fails at runtime.
+as an attribute). The
+narrowed typeshed stub makes `from collections import OrderedDict` a type error
+too, rather than something that type-checks and then fails at runtime.
 
 ## `collections.abc`
 
-The submodule exists and exports `Callable`, `Coroutine`, `Generator`,
-`Iterable`, `Iterator`, `Mapping` and `Sequence`. They answer `isinstance`, and
-name a type in an annotation, and nothing else:
+The submodule exports `Callable`, `Coroutine`, `Generator`, `Iterable`, `Iterator`, `Mapping` and `Sequence`.
 
-- **Each name is the same object `typing` exports under that name**, a
-    `typing._SpecialForm`, not an abstract base class. `repr(Callable)` is
-    `typing.Callable` where CPython writes `<class 'collections.abc.Callable'>`,
-    and `collections.abc.Callable is typing.Callable` holds where CPython says
-    they differ.
-- **`isinstance` answers from what the value is**, because there is no
-    `__subclasshook__` and no registry here. A sandbox class that defines
-    `__iter__` is an `Iterable` and one that defines `__iter__` and `__next__`
-    is an `Iterator`, as in CPython, but `Sequence` and `Mapping` are the
-    built-in types alone: `Sequence` is `str`, `bytes`, `list`, `tuple`, a
-    `namedtuple`, `range` and `deque`, and `Mapping` is `dict`, `defaultdict`
-    and `Counter`. A class of your own is neither, where CPython lets one
-    register. `issubclass(list, Sequence)` raises
-    `TypeError: issubclass() arg 2 must be a class, or tuple of classes`.
-- **`Callable` reads False for an instance of a class with a `__call__`**,
-    because Monty dispatches no `__call__`; it is the answer `callable()`
-    gives, see [classes.md](classes.md).
-- **`Iterator` reads False for `map`, `filter`, `zip`, `enumerate` and
-    `reversed`**, which are eager here and give a `list`, so they read as a
-    `Sequence` instead; see [builtins.md](builtins.md).
-- **None of them is callable or subscriptable.** `Callable[[int], int]` raises
-    `TypeError: 'typing._SpecialForm' object is not subscriptable`, the same
-    refusal the `typing` name gets (see [typing.md](typing.md)). An annotation
-    is never evaluated, so writing one costs nothing.
-- **Every other name CPython exports is missing**, including `Hashable`,
-    `Awaitable`, `Container`, `Set`, `MutableMapping` and the rest:
+- **Each name is the object `typing` exports under that name**, not an abstract base class.
+    `repr(Callable)` is `typing.Callable` where CPython gives `<class 'collections.abc.Callable'>`, and
+    `collections.abc.Callable is typing.Callable` holds where CPython says they differ.
+- **`isinstance` answers from what the value is**, since Monty has no `__subclasshook__` and no registry.
+    `Sequence` is `str`, `bytes`, `list`, `tuple`, a `namedtuple`, `range` and `deque`; `Mapping` is `dict`,
+    `defaultdict` and `Counter`. A class of your own is neither, and cannot register.
+    `issubclass(list, Sequence)` raises `TypeError`.
+- **Every other name is missing**, such as `Hashable`, `Awaitable`, `Container` and `MutableMapping`:
     `from collections.abc import Hashable` raises
     `ImportError: cannot import name 'Hashable' from 'collections.abc' (unknown location)`.
-- **`import collections.abc` needs an alias**, as every dotted module does:
-    write `import collections.abc as abc`, `from collections import abc`, or
-    `from collections.abc import ...`. See [modules.md](modules.md).
 
 ## `deque`
 
@@ -68,21 +43,18 @@ name a type in an annotation, and nothing else:
 - **Returned to the host as a plain `list`**, so the `maxlen` bound and the
     deque-ness are lost; sending it back yields a `list`. (Same as
     defaultdict/Counter, which arrive as plain dicts.)
-- **Mutation during iteration is not detected through `enumerate`/`zip`/`map`/
-    `filter`/`reversed`**: those are eager (see [builtins.md](builtins.md)), so
+- **Mutation during iteration is not detected through `enumerate`/`zip`/`reversed`**:
+    those are eager (see [builtins.md](builtins.md)), so
     the deque is fully read before the loop body runs. `for x in d` and explicit
     `iter()`/`next()` detect it exactly as CPython does.
 - **Extending from an eager builtin loses the partial result when it raises.**
     `extend`/`extendleft`/`+=` append each item as the source yields it, so an
     iterator raising part-way leaves the earlier items in place, as in CPython.
-    But `map`/`filter`/`zip`/`enumerate` are eager (see
-    [builtins.md](builtins.md)), so `d += map(f, xs)` with a raising `f` raises
-    before the extend begins and appends nothing, where CPython appends whatever
-    was yielded first.
+    But `zip` and `enumerate` are eager (see [builtins.md](builtins.md)), so `d += enumerate(xs)` with a raising
+    source raises before the extend begins and appends nothing, where CPython appends whatever was yielded first.
 
-`del d[i]` and subclassing (`class Q(deque)`) both fail at *compile* time: the
-`del` statement and class inheritance are unimplemented Monty-wide (see
-[language.md](language.md) / [classes.md](classes.md)), not deque limitations.
+Subclassing (`class Q(deque)`) raises `TypeError`: Monty only supports inheriting from Python-defined classes
+and `object` (see [classes.md](classes.md#inheritance)).
 
 ## `namedtuple`
 
@@ -95,17 +67,25 @@ divergences. `repr(Point)` is `<class 'Point'>` where CPython gives
 
 - **A `default_factory` cannot call an external or `os` function**; a
     missing-key access then raises `NotImplementedError`. Plain factories (`int`,
-    `list`, `lambda`, ordinary functions) work. This applies to every callback
-    Monty invokes synchronously mid-expression (a `__repr__`, for one; see
-    [classes.md](classes.md)), not just defaultdict.
+    `list`, `lambda`, ordinary functions) work.
+    Other synchronous callbacks, such as `__repr__`, have the same restriction.
 - **Crosses the host boundary as a plain `dict`**: the `default_factory` is a
     function and cannot cross, so sending the dict back yields a plain `dict`.
 
 ## `Counter`
 
+- **Unbound Python-defined methods use native receiver representations.**
+    `Counter.most_common(mapping)`, `Counter.total(mapping)`, `Counter.elements(mapping)`,
+    `Counter.update(mapping, ...)` and `Counter.subtract(mapping, ...)` accept native dictionaries,
+    including defaultdicts, but do not invoke a custom receiver's `items`, `values`, or `get` methods.
+    Their argument parsing also follows Monty's native method conventions: `self` must be positional,
+    and keyword acceptance and argument-count messages can differ from CPython's Python-defined methods.
+    `Counter.copy(value)` supports native constructors; custom receiver classes are not supported.
+
 - **`elements()` returns a list**, not CPython's lazy iterator. The values and
     order match, but the whole sequence is built up front, so a very large count
     can hit the memory limit where CPython would stream.
+
 - **Crosses the host boundary as a plain `dict`.**
 
 ## Qualified vs bare type names
@@ -120,3 +100,8 @@ surfaces.
 except `repr(Counter)`, which is `<class 'collections.Counter'>` where Monty
 writes `<class 'Counter'>`. Everywhere else — `__name__`, the `cannot use ...`
 unhashable clause, other type-naming errors — the bare name matches.
+
+Counting an unhashable element (`Counter([[1]])`, `Counter().update([[1]])`) raises
+`TypeError: cannot use 'list' as a dict key (unhashable type: 'list')`, where CPython's `_count_elements` says only
+`unhashable type: 'list'`.
+`Counter.subtract()` matches CPython, which counts through `dict.get()` there.

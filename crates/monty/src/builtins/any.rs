@@ -5,21 +5,34 @@ use crate::{
     bytecode::{CallResult, VM},
     defer_drop,
     exception_private::RunResult,
-    types::{PyTrait, generator::Reader},
+    frozen::FrozenFunction,
+    types::PyTrait,
     value::Value,
 };
+
+/// Reads a generator for `any()` (`all` false) or `all()` (`all` true) on the VM's own
+/// loop, one value at a time, and stops at the value that decides, so a call to the
+/// host in the generator's body suspends the run and the generator keeps the rest.
+pub(crate) const ANY_ALL_SOURCE: &str = r"
+def __monty_any_all(generator, all):
+    for item in generator:
+        if all:
+            if not item:
+                return False
+        elif item:
+            return True
+    return all
+";
 
 /// Implementation of the any() builtin function.
 ///
 /// Returns True if any element of the iterable is true.
 /// Returns False for an empty iterable. Short-circuits on the first truthy value.
-/// A generator is read on the VM's own loop, one value at a time, so a call to
-/// the host in its body suspends the run as it would anywhere.
+/// A generator is read in [`ANY_ALL_SOURCE`].
 pub fn builtin_any(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     let iterable = args.get_one_arg("any", vm.heap)?;
-    if let Some(gen_id) = vm.unfinished_generator(&iterable) {
-        vm.push(iterable);
-        return vm.read_generator(gen_id, Reader::Test(false));
+    if vm.is_unfinished_generator(&iterable) {
+        return vm.call_frozen_exact(FrozenFunction::AnyAll, [iterable, Value::Bool(false)]);
     }
     let iter = iterable.into_py_iter(vm)?.require_synchronous(vm)?;
     defer_drop!(iter, vm);
@@ -27,7 +40,7 @@ pub fn builtin_any(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
 
     while let Some(item) = iter.py_next(vm)? {
         defer_drop!(item, vm);
-        if item.py_bool(vm)? {
+        if item.py_bool_sync(vm)? {
             return Ok(CallResult::Value(Value::Bool(true)));
         }
     }

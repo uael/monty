@@ -95,7 +95,7 @@ assert p.match('banana', 2) is None, 'match fails at pos'
 assert re.compile('b|ab').match('xab', 1).span() == (1, 3), 'match at pos tries each branch'
 assert re.compile('(?<=n)a').match('banana', 3).span() == (3, 4), 'match lookbehind sees before pos'
 assert re.compile(r'\Aa').match('banana', 1) is None, r'\A does not match at pos'
-assert re.compile('').match('abc', 2, 1).span() == (2, 2), 'empty match with endpos before pos'
+assert re.compile('').match('abc', 2, 1) is None, 'no match with endpos before pos'
 assert re.compile('a|an').fullmatch('banana', 3, 5).span() == (3, 5), 'fullmatch to endpos'
 assert re.compile('an').fullmatch('banana', 1) is None, 'fullmatch fails before the end'
 assert re.compile('ana').fullmatch('banana', 3).span() == (3, 6), 'fullmatch from pos'
@@ -132,4 +132,4 @@ try:
     p.match()
     assert False, 'no argument should raise'
 except TypeError as e:
-    assert str(e) == "match() missing required argument 'string' (pos 1)", str(e)
+    assert str(e) == "prefixmatch() missing required argument 'string' (pos 1)", str(e)

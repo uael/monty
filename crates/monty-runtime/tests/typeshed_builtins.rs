@@ -1,7 +1,7 @@
 //! The vendored `builtins.pyi` and the interpreter bind the same builtin names.
 //!
-//! `crates/monty-typeshed/update.py` trims upstream's `builtins.pyi` to hand-written allow lists, and nothing
-//! regenerates them when the interpreter grows a builtin. A name the interpreter binds and the stub lacks makes
+//! `scripts/vendor_typeshed.py` builds the vendored `builtins.pyi` from upstream's and the patches of
+//! `crates/monty-typeshed/patches`, and nothing changes those patches when the interpreter grows a builtin. A name the interpreter binds and the stub lacks makes
 //! `monty -t` refuse code that runs; a name the stub binds and the interpreter lacks passes `monty -t` and then
 //! raises `NameError`.
 //!
@@ -107,8 +107,8 @@ fn the_stub_binds_a_builtin_exactly_when_the_interpreter_binds_it() {
         .collect();
     assert!(
         apart.is_empty(),
-        "the stub and the interpreter disagree on these names, as (name, runs, type-checks); keep ALLOWED_FUNCTIONS, \
-     ALLOWED_CLASSES and ALLOWED_NAMES in crates/monty-typeshed/update.py in step with the interpreter: {apart:?}"
+        "the stub and the interpreter disagree on these names, as (name, runs, type-checks); keep the patches of \
+     crates/monty-typeshed/patches in step with the interpreter: {apart:?}"
     );
 }
 

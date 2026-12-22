@@ -1,7 +1,7 @@
 import { test } from 'vitest'
 import { t } from './assertions.js'
 
-import { MontyRuntimeError, NOT_HANDLED } from '@pydantic/monty'
+import { MontyRuntimeError, MontyTypingError, NOT_HANDLED } from '@pydantic/monty'
 import { setupPool } from './helpers.js'
 
 const { run, pool } = setupPool()
@@ -240,9 +240,11 @@ const exceptionTypes: Array<[string, string]> = [
   ['re.PatternError', 're.PatternError'],
   ['binascii.Error', 'binascii.Error'],
   ['binascii.Incomplete', 'binascii.Incomplete'],
+  ['statistics.StatisticsError', 'statistics.StatisticsError'],
   ['_csv.Error', '_csv.Error'],
   ['decimal.InvalidOperation', 'decimal.InvalidOperation'],
   ['decimal.DivisionByZero', 'decimal.DivisionByZero'],
+  ['asyncio.exceptions.InvalidStateError', 'asyncio.exceptions.InvalidStateError'],
   ['SomeCustomError', 'RuntimeError'],
 ]
 
@@ -308,6 +310,7 @@ caught
 const dottedTypes: Array<[string, string, string]> = [
   ['binascii.Error', 'binascii', 'ValueError'],
   ['binascii.Incomplete', 'binascii', 'Exception'],
+  ['statistics.StatisticsError', 'statistics', 'ValueError'],
   ['json.JSONDecodeError', 'json', 'ValueError'],
   ['tomllib.TOMLDecodeError', 'tomllib', 'ValueError'],
   ['re.PatternError', 're', 'Exception'],
@@ -334,6 +337,28 @@ caught
     t.is(await run(code, { externalLookup: { fail } }), `${dottedName}: test message`)
   })
 }
+
+// The bridge name keeps CPython's defining module, which the sandbox cannot
+// import, so the class is caught through its `asyncio` re-export.
+test('external function InvalidStateError caught as asyncio.InvalidStateError', async () => {
+  const code = `
+import asyncio
+try:
+    fail()
+except asyncio.InvalidStateError as exc:
+    caught = f'InvalidStateError: {exc}'
+except Exception as exc:
+    caught = f'Exception: {exc}'
+caught
+`
+  const fail = () => {
+    const error = new Error('test message')
+    error.name = 'asyncio.exceptions.InvalidStateError'
+    throw error
+  }
+
+  t.is(await run(code, { externalLookup: { fail } }), 'InvalidStateError: test message')
+})
 
 // =============================================================================
 // Exception in various contexts
@@ -580,4 +605,27 @@ test('get_type_hints of a host function is empty and never reaches os', async ()
   const hints = await run(code, { externalLookup: { fetch: () => null }, os })
   t.deepEqual(hints, new Map())
   t.deepEqual(osCalls, [])
+})
+
+// =============================================================================
+// Import prelude
+// =============================================================================
+
+test('the import prelude binds common modules lazily', async () => {
+  t.is(await run("math.sqrt(json.loads('81'))", { typeCheck: true }), 9)
+  t.deepEqual(await run("import sys\n['json' in sys.modules, 'json' in sys.lazy_modules]"), [false, true])
+  const error = await t.throwsAsync(() => run('math.sqrt(9)', { importPrelude: false }), {
+    instanceOf: MontyRuntimeError,
+  })
+  t.is(error.message, "NameError: name 'math' is not defined")
+  const typingError = await t.throwsAsync(() => run('math.sqrt(9)', { importPrelude: false, typeCheck: true }), {
+    instanceOf: MontyTypingError,
+  })
+  t.true(typingError.message.includes('Name `math` used when not defined'), typingError.message)
+})
+
+test('inputs rebind an import prelude name and externalLookup is not asked for one', async () => {
+  t.is(await run('time', { inputs: { time: 7 } }), 7)
+  t.is(await run('type(time).__name__', { externalLookup: { time: 7 } }), 'module')
+  t.is(await run('time', { externalLookup: { time: 7 }, importPrelude: false }), 7)
 })

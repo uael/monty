@@ -12,7 +12,7 @@ Or with pip:
 pip install pydantic-monty
 ```
 
-Requires Python 3.10 or newer.
+Requires Python 3.11 or newer.
 The download is about 4.5 MB and there is nothing else to run: no daemon, no image, no API key.
 
 `pydantic-monty` is a metapackage with no code of its own; it pins two distributions:
@@ -74,6 +74,23 @@ with Monty() as pool:
 
 When the `with` block on the session exits, the worker goes back to the pool and the session state is gone.
 
+## Import prelude
+
+A session starts with a lazy import of [common modules](../limitations/modules.md#import-prelude), so code that
+forgets `import json` still runs:
+
+```python
+from pydantic_monty import Monty
+
+with Monty() as pool:
+    with pool.checkout() as session:
+        print(session.feed_run("math.sqrt(json.loads('81'))"))
+        #> 9.0
+```
+
+Assignments and `inputs` rebind those names, but `external_lookup` is not asked for a name while its prelude binding stands.
+Pass `pool.checkout(import_prelude=False)` to require explicit imports.
+
 ## Getting values in
 
 There are two ways to give the sandbox values from the host.
@@ -112,6 +129,8 @@ See [importing host modules](../host-functions.md#importing-host-modules).
 `Ellipsis`, `NotImplemented`, `datetime.date`, `datetime.datetime`, `datetime.timedelta`, `datetime.timezone`,
 `decimal.Decimal` (exactly, as its string form), named tuples, exception instances, and the type objects of the data types Monty models (`int`, `str`, `datetime.date`, ...)
 all convert in both directions.
+Named tuples come out as [`MontyNamedTuple`][pydantic_monty.MontyNamedTuple], one tuple class shared by every
+sandbox named-tuple type, with the type name in `_type_name`.
 Builtin functions and other type objects come out as a read-only [`MontyStdTypeProxy`][pydantic_monty.MontyStdTypeProxy]
 carrying the name; see [host-value limitations](../limitations/host-values.md#lossy-outputs).
 Class instances differ in each direction: a host instance enters only wrapped in [`ClassInstance`][pydantic_monty.ClassInstance], and a sandbox-defined
@@ -218,7 +237,7 @@ with Monty() as pool:
 ```
 
 See [resource limits](../resource-limits.md), [type checking](../type-checking.md) and the [security
-model](../security.md#the-clock).
+model](../security/architecture.md#the-clock).
 
 ## Async
 
@@ -422,6 +441,7 @@ from pydantic_monty import Monty
 pool = Monty(
     binary_path=None,  # explicit path to the `monty` worker binary
     min_processes=1,  # workers spawned eagerly and kept warm
+    pre_warm=0,  # idle workers kept ready beyond those checked out
     max_processes=None,  # cap on live workers; defaults to the CPU count
     checkout_timeout=None,  # seconds `checkout()` waits for a free worker
     request_timeout=None,  # hard per-turn deadline; kills the worker
@@ -439,7 +459,7 @@ A loop of quick host calls resets it each turn; set [`max_feed_duration_secs`](.
 ## Where next
 
 - [`pydantic_monty` API reference](../api/python/pools.md) — every class, method and option.
-- [Host functions](../host-functions.md) — the only way code in the sandbox reaches anything outside it.
+- [Host functions](../host-functions.md).
 - [Host objects](../host-objects.md) — exposing objects and classes with per-attribute and per-method policies.
 - [Filesystem access](../filesystem.md) — mounts and the `os` callback.
 - [Snapshots](../snapshots.md) — `feed_start`, `dump()` and resuming later.

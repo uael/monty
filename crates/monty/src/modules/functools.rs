@@ -7,15 +7,14 @@
 
 use crate::{
     args::{ArgValues, FromArgs},
-    builtins::{Builtins, BuiltinsFunctions},
+    builtins::BuiltinsFunctions,
     bytecode::{CallResult, VM},
     defer_drop,
-    exception_private::{ExcType, RunResult},
+    exception_private::RunResult,
     frozen::FrozenFunction,
-    heap::{HeapData, HeapId},
     intern::StaticStrings,
     modules::ModuleFunctions,
-    types::{BuiltinType, Module, PyTrait, lru_cache},
+    types::{Module, PyTrait, Type, lru_cache},
     value::Value,
 };
 
@@ -43,16 +42,17 @@ def __monty_functools_reduce(function, iterable, accumulator, has_initial, iter_
 ///
 /// `partial` is absent because it is exposed as a type object rather than a
 /// function, so `type(p) is functools.partial` holds.
+#[monty_macros::explicit_discriminants(checksum = 0x3394_8a45_b69b_a9c5)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum FunctoolsFunctions {
-    Reduce,
-    Cache,
-    LruCache,
+    Reduce = 0,
+    Cache = 1,
+    LruCache = 2,
 }
 
-/// Creates the `functools` module on the heap.
-pub fn create_module(vm: &mut VM<'_>) -> HeapId {
+/// Creates the `functools` module.
+pub fn create_module(vm: &mut VM<'_>) -> Module {
     let mut module = Module::new(StaticStrings::Functools, vm.interns);
 
     module.set_attr(
@@ -60,11 +60,7 @@ pub fn create_module(vm: &mut VM<'_>) -> HeapId {
         Value::ModuleFunction(ModuleFunctions::Functools(FunctoolsFunctions::Reduce)),
         vm,
     );
-    module.set_attr(
-        StaticStrings::Partial,
-        Value::Builtin(Builtins::Type(BuiltinType::Partial)),
-        vm,
-    );
+    module.set_attr(StaticStrings::Partial, Value::from(Type::Partial), vm);
 
     module.set_attr(
         StaticStrings::Cache,
@@ -76,7 +72,7 @@ pub fn create_module(vm: &mut VM<'_>) -> HeapId {
         Value::ModuleFunction(ModuleFunctions::Functools(FunctoolsFunctions::LruCache)),
         vm,
     );
-    vm.heap.allocate(HeapData::Module(Box::new(module)))
+    module
 }
 
 /// Dispatches a call to a `functools` module function.
@@ -125,10 +121,10 @@ fn call_reduce(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
             iterable,
             initial.unwrap_or(Value::None),
             Value::Bool(has_initial),
-            Value::Builtin(Builtins::Type(BuiltinType::Iterator)),
-            Value::Builtin(Builtins::Function(BuiltinsFunctions::Next)),
-            Value::Builtin(Builtins::ExcType(ExcType::StopIteration)),
-            Value::Builtin(Builtins::ExcType(ExcType::TypeError)),
+            Value::from(Type::Iterator),
+            Value::from(BuiltinsFunctions::Next),
+            Value::from(Type::StopIteration),
+            Value::from(Type::TypeError),
         ],
     )
 }
@@ -162,17 +158,18 @@ fn call_lru_cache_factory(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> 
     let LruCacheArgs { maxsize, typed } = LruCacheArgs::from_args(args, vm)?;
     defer_drop!(maxsize, vm);
     defer_drop!(typed, vm);
-    let typed_flag = typed.py_bool(vm)?;
-    match maxsize {
-        Value::Int(size) => {
-            let size = u64::try_from(*size).unwrap_or(0);
-            lru_cache::allocate(None, Some(size), typed_flag, vm)
+    let size = match maxsize {
+        Value::Int(size) => Some(u64::try_from(*size).unwrap_or(0)),
+        Value::Bool(flag) => Some(u64::from(*flag)),
+        Value::None => None,
+        _ => {
+            if let Value::Bool(typed) = typed
+                && maxsize.is_callable(vm)
+            {
+                return lru_cache::allocate(Some(maxsize.clone_with_heap(vm)), Some(128), *typed, vm);
+            }
+            return Err(lru_cache::bad_maxsize_error());
         }
-        Value::Bool(flag) => lru_cache::allocate(None, Some(u64::from(*flag)), typed_flag, vm),
-        Value::None => lru_cache::allocate(None, None, typed_flag, vm),
-        _ if maxsize.is_callable(vm) => {
-            lru_cache::allocate(Some(maxsize.clone_with_heap(vm)), Some(128), typed_flag, vm)
-        }
-        _ => Err(lru_cache::bad_maxsize_error()),
-    }
+    };
+    lru_cache::allocate(None, size, typed.py_bool_sync(vm)?, vm)
 }

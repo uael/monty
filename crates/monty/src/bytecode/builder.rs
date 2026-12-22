@@ -61,15 +61,6 @@ pub struct CodeBuilder {
     /// Populated during compilation to enable proper NameError messages
     /// when accessing undefined local variables.
     local_names: Vec<Option<StringId>>,
-
-    /// Set when [`Opcode::Yield`] is emitted, making the built [`Code`] a
-    /// generator body. Raised here rather than by the compiler so it always
-    /// describes the instructions actually emitted.
-    is_generator: bool,
-    /// Whether the body awaits, so a snippet compiled with
-    /// `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` becomes a coroutine rather than running
-    /// where it stands.
-    is_coroutine: bool,
 }
 
 impl CodeBuilder {
@@ -173,26 +164,40 @@ impl CodeBuilder {
         self.emit_with_operand(Opcode::CallFunctionKw, Operand::CallKw { pos_count, kwname_ids })
     }
 
-    /// Emits CallAttrKw with inline keyword names.
+    /// Emits a prepared attribute call with inline keyword names.
     ///
     /// Operands: attr_name_id (u16) + pos_count (u8) + kw_count (u8) + kw_count * name (u16 each)
     ///
     /// The kwname_ids slice holds the name operand of each keyword argument, see
     /// [`name`](Self::name), in order matching how the values were pushed to the stack.
-    pub fn emit_call_attr_kw(
+    pub fn emit_call_prepared_attr(
         &mut self,
         attr_name_id: u16,
         pos_count: u8,
         kwname_ids: &[u16],
     ) -> Result<(), CompileError> {
         self.emit_with_operand(
-            Opcode::CallAttrKw,
+            Opcode::CallPreparedAttr,
             Operand::CallAttrKw {
                 attr_name_id,
                 pos_count,
                 kwname_ids,
             },
         )
+    }
+
+    /// Truth-tests before branching so the conversion can suspend.
+    pub fn emit_truth_jump(&mut self, op: Opcode) -> Result<JumpLabel, CompileError> {
+        self.emit(Opcode::ToBool)?;
+        self.emit_jump(op)
+    }
+
+    /// Preserves the original operand on the jump path, dropping it on fall-through.
+    pub fn emit_truth_jump_or_pop(&mut self, op: Opcode) -> Result<JumpLabel, CompileError> {
+        self.emit(Opcode::Dup)?;
+        let jump = self.emit_truth_jump(op)?;
+        self.emit(Opcode::Pop)?;
+        Ok(jump)
     }
 
     /// Emits a forward jump instruction, returning a label to patch later.
@@ -425,6 +430,7 @@ impl CodeBuilder {
         let idx_u16 = u16::try_from(self.constants.len()).map_err(|_| self.constant_pool_full())?;
         self.constants.push(value);
         Ok(idx_u16)
+        // drop-lint: ignore drop value::Value — TODO: triage refcount finding.
     }
 
     /// Returns the operand that names `name_id` in this body, adding it to the
@@ -510,23 +516,7 @@ impl CodeBuilder {
             self.location_table,
             self.exception_table,
             local_names,
-            self.is_generator,
-            self.is_coroutine,
         )
-    }
-
-    /// Marks the body a generator, which a `yield` or a `yield from` does.
-    ///
-    /// Tracked from the expressions rather than from the `Yield` instruction,
-    /// because an `await` compiles to one too and awaiting does not make a
-    /// generator; see the `Send` loop in `Expr::Await`.
-    pub fn mark_generator(&mut self) {
-        self.is_generator = true;
-    }
-
-    /// Marks the body one that awaits; see [`CodeBuilder::is_coroutine`].
-    pub fn mark_coroutine(&mut self) {
-        self.is_coroutine = true;
     }
 
     /// Records the current location in the location table if set and not

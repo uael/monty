@@ -15,19 +15,17 @@ mod timsort;
 use std::{cmp::Ordering, mem};
 
 use smallvec::SmallVec;
-use timsort::{SortAborted, sort_short, timsort};
+use timsort::{SortAborted, SortContext, sort_short, timsort};
 
 use crate::{
     args::{ArgValues, FromArgs, LaxBool},
-    builtins::Builtins,
     bytecode::{CallResult, VM},
     defer_drop, defer_drop_mut,
-    exception_private::{ExcType, RunError, RunResult},
-    expressions::CmpOperator,
+    exception_private::{ExcType, ExcTypeExt, RunError, RunResult},
     frozen::{FrozenFunction, FrozenFunctions},
-    heap::{HeapData, HeapReadOutput},
+    heap::{DropWithContext, HeapReadOutput},
     modules::ModuleFunctions,
-    types::{CmpOrder, PyTrait, long_int::i64_cmp_f64},
+    types::{Type, long_int::i64_cmp_f64},
     value::Value,
 };
 
@@ -98,7 +96,7 @@ pub fn sort_by_key(items: Value, key: Value, reverse: bool, original: Value, vm:
             original,
             Value::ModuleFunction(ModuleFunctions::Frozen(FrozenFunctions::OrderByKeys)),
             Value::ModuleFunction(ModuleFunctions::Frozen(FrozenFunctions::RestoreSorted)),
-            Value::Builtin(Builtins::ExcType(ExcType::BaseException)),
+            Value::from(Type::BaseException),
         ],
     )
 }
@@ -122,7 +120,7 @@ pub fn sort_values(values: &mut [Value], reverse: bool, vm: &mut VM<'_>) -> RunR
             cmp.finish(sorted)
         })
     } else {
-        let mut indices = identity_permutation(values.len());
+        let mut indices = identity_permutation(values.len(), vm)?;
         let result = sort_indices(&mut indices, values, reverse, vm);
         apply_permutation(values, &mut indices);
         result
@@ -160,7 +158,13 @@ pub(crate) fn call_order_by_keys(args: ArgValues, vm: &mut VM<'_>) -> RunResult<
         key_values.len(),
         "a sort by key has one key for each item"
     );
-    let mut indices = identity_permutation(values.len());
+    let mut indices = match identity_permutation(values.len(), vm) {
+        Ok(indices) => indices,
+        Err(error) => {
+            put_list_items(items, mem::take(values), vm);
+            return Err(error);
+        }
+    };
     let sorted = sort_indices(&mut indices, key_values, reverse, vm);
     apply_permutation(values, &mut indices);
     put_list_items(items, mem::take(values), vm);
@@ -175,7 +179,7 @@ pub(crate) fn take_list_items(list: &Value, vm: &mut VM<'_>) -> Vec<Value> {
     let HeapReadOutput::List(list) = vm.heap.read(id) else {
         unreachable!("a frozen sort passes lists")
     };
-    mem::take(list.get_mut(vm.heap).as_vec_mut())
+    list.get_mut(vm.heap).replace_items(Vec::new())
 }
 
 /// Puts `items` into the list `list` in place of what it holds, and gives
@@ -187,12 +191,7 @@ pub(crate) fn put_list_items(list: &Value, items: Vec<Value>, vm: &mut VM<'_>) -
     let HeapReadOutput::List(list) = vm.heap.read(id) else {
         unreachable!("a frozen sort passes lists")
     };
-    let has_refs = items.iter().any(|v| matches!(v, Value::Ref(_)));
-    let held = mem::replace(list.get_mut(vm.heap).as_vec_mut(), items);
-    if has_refs {
-        list.get_mut(vm.heap).set_contains_refs();
-    }
-    held
+    list.get_mut(vm.heap).replace_items(items)
 }
 
 /// Stably sorts `indices` so that `values[indices[0]], values[indices[1]], ...` ascend under Python's `<`.
@@ -218,12 +217,16 @@ pub fn sort_indices_by<'h>(
     indices: &mut [usize],
     reverse: bool,
     vm: &mut VM<'h>,
-    mut lt: impl FnMut(usize, usize, &mut VM<'h>) -> RunResult<bool>,
+    lt: impl FnMut(usize, usize, &mut VM<'h>) -> RunResult<bool>,
 ) -> RunResult<()> {
     with_reversal(indices, reverse, |indices| {
-        let mut cmp = Comparer::new(vm);
-        let sorted = timsort(indices, |a, b| cmp.lt(|vm| lt(a, b, vm)));
-        cmp.finish(sorted)
+        // drop-lint: ignore transfer sorting::Comparer<'_, '_> -- `finish` consumes the comparer after `timsort`
+        let mut context = IndexSort {
+            cmp: Comparer::new(vm),
+            lt,
+        };
+        let sorted = timsort(indices, &mut context);
+        context.cmp.finish(sorted)
     })
 }
 
@@ -231,8 +234,15 @@ pub fn sort_indices_by<'h>(
 const SHORT_SORT_LEN: usize = 64;
 
 /// The ids `0..len` in order, the starting point of an index sort; inline for the short lists most sorts see.
-fn identity_permutation(len: usize) -> SmallVec<[usize; 32]> {
-    (0..len).collect()
+fn identity_permutation(len: usize, vm: &VM<'_>) -> RunResult<SmallVec<[usize; 32]>> {
+    if len > 32 {
+        vm.heap
+            .tracker()
+            .check_allocation(len.saturating_mul(size_of::<usize>()))?;
+    }
+    let mut indices = SmallVec::with_capacity(len);
+    indices.extend(0..len);
+    Ok(indices)
 }
 
 /// Runs `sort` with `items` reversed before and after when `reverse` is set, which is how CPython sorts in reverse
@@ -272,7 +282,7 @@ impl TotalOrder {
             let is_ordered = |v: &Value| Number::of(v).is_some_and(|n| !n.is_nan());
             values.iter().all(is_ordered).then_some(Self::Numbers)
         } else {
-            let is_short = |v: &Value| str_of(v, vm).is_some_and(|s| s.len() <= MAX_FAST_STR_LEN);
+            let is_short = |v: &Value| v.as_str(vm).is_some_and(|s| s.len() <= MAX_FAST_STR_LEN);
             values.iter().all(is_short).then_some(Self::Strs)
         }
     }
@@ -287,9 +297,40 @@ impl TotalOrder {
         // The `None`s cannot happen: `of` checked every element.
         let ordering = match self {
             Self::Numbers => Number::of(a).zip(Number::of(b)).and_then(|(a, b)| a.partial_cmp(b)),
-            Self::Strs => str_of(a, vm).zip(str_of(b, vm)).map(|(a, b)| a.cmp(b)),
+            Self::Strs => a.as_str(vm).zip(b.as_str(vm)).map(|(a, b)| a.cmp(b)),
         };
         ordering.unwrap_or(Ordering::Equal)
+    }
+}
+
+/// The VM state shared by index comparisons and merge scratch growth.
+struct IndexSort<'v, 'h, F> {
+    cmp: Comparer<'v, 'h>,
+    lt: F,
+}
+
+impl<'h, F: FnMut(usize, usize, &mut VM<'h>) -> RunResult<bool>> SortContext for IndexSort<'_, 'h, F> {
+    fn lt(&mut self, a: usize, b: usize) -> Result<bool, SortAborted> {
+        self.cmp.lt(|vm| (self.lt)(a, b, vm))
+    }
+
+    fn grow_scratch(&mut self, scratch: &mut Vec<usize>, len: usize) -> Result<(), SortAborted> {
+        let cap = scratch.capacity();
+        let target = len.max(cap.saturating_mul(2));
+        let bytes = (target - cap).saturating_mul(size_of::<usize>());
+        let result = self
+            .cmp
+            .vm
+            .heap
+            .tracker()
+            .check_allocation(bytes)
+            .map_err(Into::into)
+            .and_then(|()| {
+                scratch
+                    .try_reserve_exact(target - scratch.len())
+                    .map_err(|_| ExcType::allocation_too_large())
+            });
+        result.map_err(|error| self.cmp.record(error))
     }
 }
 
@@ -320,29 +361,35 @@ impl<'v, 'h> Comparer<'v, 'h> {
     #[inline(always)]
     fn lt(&mut self, lt: impl FnOnce(&mut VM<'h>) -> RunResult<bool>) -> Result<bool, SortAborted> {
         self.count += 1;
-        let lt = match self.vm.heap.tracker.check_time_every(self.count) {
+        let lt = match self.vm.heap.tracker().check_time_every(self.count) {
             Ok(()) => lt(self.vm),
             Err(e) => Err(e.into()),
         };
-        lt.map_err(|e| {
-            self.error = Some(e);
-            SortAborted
-        })
+        lt.map_err(|error| self.record(error))
+    }
+
+    /// Saves the VM error without passing it through the sort's hot path.
+    fn record(&mut self, error: RunError) -> SortAborted {
+        self.error.replace(error).drop_with(self.vm);
+        SortAborted
     }
 
     /// Turns the sort's outcome back into the error that stopped it, if any.
     fn finish(self, sorted: Result<(), SortAborted>) -> RunResult<()> {
-        sorted.map_err(|SortAborted| {
-            self.error
-                .expect("only `Comparer::lt` aborts a sort, and it stashes its error first")
-        })
+        let Self { error, vm, .. } = self;
+        match sorted {
+            Ok(()) => {
+                error.drop_with(vm);
+                Ok(())
+            }
+            Err(SortAborted) => Err(error.expect("a sort abort stashes its error first")),
+        }
     }
 }
 
 /// Python's `a < b`, the only comparison the sort makes.
 ///
-/// Only heap values other than `str` can answer `<` themselves (sets, `Counter`, `Decimal`), so the rest skip
-/// [`VM::cmp_values`]'s rich-comparison hooks; the common pairs are answered inline.
+/// Common scalar pairs are answered inline; other operands use reflected rich comparison.
 #[expect(
     clippy::inline_always,
     reason = "runs once per comparison; inlining it measurably speeds up sorts"
@@ -354,26 +401,16 @@ pub(crate) fn py_lt(a: &Value, b: &Value, vm: &mut VM<'_>) -> RunResult<bool> {
         (Value::Float(a), Value::Float(b)) => Ok(a < b),
         // A `NaN` operand is unordered, so `<` is `False`.
         _ if let (Some(a), Some(b)) = (Number::of(a), Number::of(b)) => Ok(a.partial_cmp(b) == Some(Ordering::Less)),
-        _ if let (Some(a), Some(b)) = (str_of(a, vm), str_of(b, vm)) => Ok(a < b),
-        (Value::Ref(_), _) | (_, Value::Ref(_)) => vm.cmp_values(CmpOperator::Lt, a, b),
-        _ => match a.py_cmp(b, vm)? {
-            CmpOrder::Ordered(ordering) => Ok(ordering.is_lt()),
-            CmpOrder::Unordered => Ok(false),
-            // Raises CPython's `TypeError`.
-            CmpOrder::Incomparable => vm.cmp_values(CmpOperator::Lt, a, b),
-        },
+        _ if let (Some(a), Some(b)) = (a.as_str(vm), b.as_str(vm)) => Ok(a < b),
+        _ => a.py_lt_operator(b, vm),
     }
 }
 
 /// Equality as CPython's tuple comparison asks it of an element pair, identity first.
 ///
-/// Numbers compare by value: Monty's immediate floats have no identity, so a `NaN` is never equal to another
-/// (see `limitations/language.md`), where [`Value::py_eq`] would call two `NaN`s with the same bits identical.
+/// Immediate floats retain Monty's [value-derived identity](Value::is), including NaNs.
 pub(crate) fn py_eq_item(a: &Value, b: &Value, vm: &mut VM<'_>) -> RunResult<bool> {
-    match (Number::of(a), Number::of(b)) {
-        (Some(a), Some(b)) => Ok(a.partial_cmp(b) == Some(Ordering::Equal)),
-        _ => a.py_eq(b, vm),
-    }
+    a.py_eq(b, vm)
 }
 
 /// A number whose order needs no VM: an `int` that fits in `i64`, a `bool`, or a `float`.
@@ -405,18 +442,6 @@ impl Number {
             (Self::Int(a), Self::Float(b)) => i64_cmp_f64(a, b),
             (Self::Float(a), Self::Int(b)) => i64_cmp_f64(b, a).map(Ordering::reverse),
         }
-    }
-}
-
-/// The text of a `str` value, interned or on the heap.
-fn str_of<'a>(value: &Value, vm: &'a VM<'_>) -> Option<&'a str> {
-    match value {
-        Value::InternString(id) => Some(vm.interns.get_str(*id)),
-        Value::Ref(id) => match vm.heap.get(*id) {
-            HeapData::Str(s) => Some(s.as_str()),
-            _ => None,
-        },
-        _ => None,
     }
 }
 

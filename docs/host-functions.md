@@ -118,6 +118,10 @@ Both put host values in front of the sandbox, but they differ in *when*:
 
 A name present in both is served by the eager `inputs` binding.
 Lookup only runs for undefined names; it does not override builtins.
+The session's [import prelude](limitations/modules.md#import-prelude) binds names such as `time` and `json`, so lookup
+is not asked for them while those bindings stand.
+Pass such a value through `inputs`, declare it in the session's type-check stubs, or check the session out without
+the prelude.
 See [host-function proxies](limitations/host-values.md#host-function-proxies) for caching and rebinding rules.
 
 Pass host functions through `external_lookup`.
@@ -241,8 +245,13 @@ Host tracebacks are not preserved.
 ## Async host functions
 
 With [`AsyncMonty`][pydantic_monty.AsyncMonty], callables in `external_lookup` may be coroutine functions.
-They are awaited on your event loop, so blocking work inside one blocks it exactly as it would anywhere else in your
-async code — what `AsyncMonty` moves off the loop is worker I/O, not your callbacks.
+All Python host callbacks run on your event-loop thread, including synchronous functions, print callbacks and OS handlers.
+Synchronous callbacks run inline in the task awaiting Monty, so their context-variable changes persist in that task.
+Host coroutine functions run as tasks on the same loop and inherit the context where they are scheduled.
+Print callbacks must be synchronous.
+Blocking work in a callback blocks the loop; use `asyncio.to_thread()` in coroutine functions for blocking I/O.
+Worker I/O and the default writes to stdout/stderr run without blocking the event loop.
+A full pipe can still delay turns that write to that stream, even after an earlier turn was cancelled.
 In JavaScript every host function may be async, and there is no separate pool class.
 `asyncio.gather` inside the sandbox lets several run concurrently:
 
@@ -459,8 +468,6 @@ runs the factory again.
 An import of a module absent from `external_modules` reads its `.py` file from the working directory
 (see [importing modules](filesystem.md#importing-modules)) and raises `ModuleNotFoundError` without one; the sandbox's
 own modules, `json` or `math`, are never looked up here.
-Every `import` of a host module asks again: the sandbox caches only modules read from files, and a module bound by an
-earlier feed is a plain global.
 Each import sends the entry the mapping holds at that moment, so replacing an entry changes what the next import
 binds, while a module's own `attrs` never change after construction.
 The bound value is a module object: `type(tools)` is `module`, a missing attribute raises
@@ -497,8 +504,7 @@ A host driving suspensions itself answers both like any other OS call.
 It also answers `typing.get_type_hints`, whose arguments are `('function', name)` or `('class', id)`, with a dict of
 hints; `NOT_HANDLED` gives `{}` (see [type hints](limitations/host-values.md#type-hints)).
 In Rust, `ImportArgs::candidates` lists the files to read and `find_module_file` runs the search; reply with
-`ExtFunctionResult::ModuleFile` only to an `import` with a non-empty search path, which a worker from a release before
-file imports never sends.
+`ExtFunctionResult::ModuleFile` only to an `import` with a non-empty search path.
 To type-check code that imports a host module, give the entry its `stubs`; see
 [type checking](type-checking.md#declaring-what-the-host-provides).
 

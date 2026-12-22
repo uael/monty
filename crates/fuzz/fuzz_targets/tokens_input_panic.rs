@@ -7,6 +7,7 @@
 
 use std::{
     fmt::{self, Display},
+    string::ToString,
     time::Duration,
 };
 
@@ -198,6 +199,10 @@ enum CompareOp {
 
 /// Augmented assignment operators.
 #[derive(Debug, Clone, Arbitrary)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "each variant is named as the Python operator it stands for"
+)]
 enum AugAssign {
     AddEq,
     SubEq,
@@ -526,7 +531,7 @@ impl fmt::Debug for Tokens {
 impl Tokens {
     /// Convert the tokens to Python source code.
     fn to_code(&self) -> String {
-        self.0.iter().map(|t| t.to_string()).collect()
+        self.0.iter().map(ToString::to_string).collect()
     }
 }
 

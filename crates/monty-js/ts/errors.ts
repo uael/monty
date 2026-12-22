@@ -285,12 +285,13 @@ export interface RefusalDetails {
  * credential asked for (`permission_denied`), or returning `FAILED_PRECONDITION`.
  * The server gives details in `statusCode`,
  * `statusMessage` and `remoteCause`. No session existed, so
- * nothing ran. `retryable` identifies temporary refusals; `retryAfter` is
- * the server's suggested delay, not an automatic retry. A server that
- * cannot be reached, that answers with any other status (such as
- * `UNIMPLEMENTED` from a URL that is no Monty server), or that is no gRPC
- * server at all (a web server's error page), rejects with `MontyConnectError`
- * instead.
+ * nothing ran. `retryable` identifies temporary refusals. `retryAfter` is
+ * the server's suggested delay. The pool retries a refused checkout once
+ * when the server sends a single valid `Retry-After` of at most two seconds.
+ * Waiting and redialing share a five-second budget and the checkout
+ * and dial deadlines. A retry timeout rejects with the original refusal.
+ * An unreachable server, an unexpected status such as
+ * `UNIMPLEMENTED`, or a non-gRPC response raises `MontyConnectError`.
  */
 export class MontyRefusedError extends MontyError {
   /** The status code the server refused with, by name, or `null`. */
@@ -301,7 +302,7 @@ export class MontyRefusedError extends MontyError {
   readonly remoteCause: string | null
   /** True for `RESOURCE_EXHAUSTED` or `UNAVAILABLE`; credentials must be fixed separately. */
   readonly retryable: boolean
-  /** Suggested delay in seconds, or `null` for absent or invalid `Retry-After`. */
+  /** Suggested delay in seconds from a single valid `Retry-After`, or `null`. */
   readonly retryAfter: number | null
 
   constructor(message: string, details: RefusalDetails = {}) {
@@ -395,6 +396,7 @@ export class ProtocolError extends Error {
 export const PYTHON_EXC_NAMES: ReadonlySet<string> = new Set([
   'Exception',
   'BaseException',
+  'BufferError',
   'SystemExit',
   'KeyboardInterrupt',
   'ArithmeticError',
@@ -404,10 +406,11 @@ export const PYTHON_EXC_NAMES: ReadonlySet<string> = new Set([
   'IndexError',
   'KeyError',
   'RuntimeError',
+  'asyncio.exceptions.InvalidStateError',
   'NotImplementedError',
   'RecursionError',
   'AttributeError',
-  'dataclasses.FrozenInstanceError',
+  'FrozenInstanceError',
   'NameError',
   'UnboundLocalError',
   'ValueError',
@@ -429,10 +432,12 @@ export const PYTHON_EXC_NAMES: ReadonlySet<string> = new Set([
   'StopIteration',
   'SyntaxError',
   'TimeoutError',
+  'BlockingIOError',
   'TypeError',
   're.PatternError',
   'binascii.Error',
   'binascii.Incomplete',
+  'statistics.StatisticsError',
   '_csv.Error',
   'decimal.DecimalException',
   'decimal.Clamped',
@@ -448,6 +453,10 @@ export const PYTHON_EXC_NAMES: ReadonlySet<string> = new Set([
   'decimal.Overflow',
   'decimal.Underflow',
   'decimal.FloatOperation',
+  'pydantic_core._pydantic_core.ValidationError',
+  'pydantic_core._pydantic_core.PydanticSerializationError',
+  'pydantic.errors.PydanticUserError',
+  'pydantic.errors.PydanticSchemaGenerationError',
   'GeneratorExit',
   'asyncio.exceptions.CancelledError',
 ])
@@ -519,6 +528,11 @@ function pyTypeName(value: unknown): string {
         const classType = readMarker(value, 'type')
         const name = typeof classType === 'object' && classType !== null ? readMarker(classType, 'name') : undefined
         return typeof name === 'string' ? name : 'dict'
+      }
+      if (marker === 'StatResult') return 'StatResult'
+      if (marker === 'NamedTuple') {
+        const typeName = readMarker(value, 'typeName')
+        return typeof typeName === 'string' && typeName.length > 0 ? typeName : 'namedtuple'
       }
       return typeof marker === 'string' ? (MARKED_TYPE_NAMES[marker] ?? 'dict') : 'dict'
     }

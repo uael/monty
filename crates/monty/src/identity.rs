@@ -4,20 +4,19 @@
 //! must distinguish every identity category. Compact identities remain inline
 //! Python integers; only encodings outside `i64` require a heap `LongInt`.
 
-use serde::Serialize;
-
 use crate::{
     builtins::Builtins,
     heap::{Heap, HeapId},
     modules::ModuleFunctions,
-    types::{LongInt, Property, inline_str::InlineStr},
+    py_attrs::NativeMethod,
+    types::{LongInt, Property, str::InlineStr},
     value::{Marker, Value},
 };
 
+mod payload;
+
 /// Number of low bits reserved for the identity category.
 const TAG_BITS: u8 = 5;
-/// Largest byte payload that can be shifted into a `u128` after adding its sentinel.
-const MAX_FIXED_BYTES: usize = 14;
 
 /// Complete identity key for a runtime value.
 ///
@@ -52,8 +51,12 @@ pub(crate) enum Identity {
     Builtin(Builtins),
     /// Identity of a standard-library function.
     ModuleFunction(ModuleFunctions),
+    /// A native descriptor shared by every access through its owning type.
+    NativeMethod(NativeMethod),
     /// Identity of a sandbox-defined function.
     DefFunction(usize),
+    /// Identity of an unresolved import.
+    LazyImport(usize),
     /// Identity of an interpreter marker.
     Marker(Marker),
     /// Identity of an interpreter property descriptor.
@@ -66,7 +69,7 @@ impl Identity {
     /// Builds the structural identity used by both `is` and `id()`.
     pub(crate) fn new(value: &Value) -> Self {
         match value {
-            Value::Undefined => Self::Undefined,
+            Value::Undefined | Value::PreparedMethod(..) => Self::Undefined,
             Value::Ellipsis => Self::Ellipsis,
             Value::NotImplemented => Self::NotImplemented,
             Value::None => Self::None,
@@ -78,8 +81,10 @@ impl Identity {
             Value::InternBytes(id) => Self::InternBytes(id.index()),
             Value::InternLongInt(id) => Self::InternLongInt(id.index()),
             Value::Builtin(builtin) => Self::Builtin(*builtin),
+            Value::NativeMethod(method) => Self::NativeMethod(*method),
             Value::ModuleFunction(function) => Self::ModuleFunction(*function),
             Value::DefFunction(id) => Self::DefFunction(id.index()),
+            Value::LazyImport(id) => Self::LazyImport(id.index()),
             Value::Marker(marker) => Self::Marker(*marker),
             Value::Property(property) => Self::Property(*property),
             Value::Ref(id) => Self::Heap(id.index()),
@@ -104,12 +109,16 @@ impl Identity {
             | Self::InternBytes(index)
             | Self::InternLongInt(index)
             | Self::DefFunction(index)
+            | Self::LazyImport(index)
             | Self::Heap(index) => u128::try_from(*index).expect("usize fits in u128"),
             Self::InlineString(text) => bytes_payload(text.as_str().as_bytes()),
-            Self::Builtin(value) => fixed_serde_payload(value),
-            Self::ModuleFunction(value) => fixed_serde_payload(value),
-            Self::Marker(value) => fixed_serde_payload(value),
-            Self::Property(value) => fixed_serde_payload(value),
+            Self::Builtin(value) => payload::builtin(*value),
+            Self::NativeMethod(method) => {
+                (u128::from(method.owner.legacy_index()) << 32) | u128::from(method.name.raw())
+            }
+            Self::ModuleFunction(value) => payload::module_function(*value),
+            Self::Marker(value) => payload::marker(*value),
+            Self::Property(value) => payload::property(*value),
         };
         (payload << TAG_BITS) | u128::from(self.tag())
     }
@@ -137,7 +146,9 @@ impl Identity {
             Self::InternLongInt(_) => 9,
             Self::Builtin(_) => 10,
             Self::ModuleFunction(_) => 11,
+            Self::NativeMethod(_) => 18,
             Self::DefFunction(_) => 12,
+            Self::LazyImport(_) => 19,
             Self::Marker(_) => 14,
             Self::Property(_) => 15,
             Self::Heap(_) => 16,
@@ -150,13 +161,6 @@ fn bytes_payload(bytes: &[u8]) -> u128 {
     bytes
         .iter()
         .fold(1, |payload, byte| (payload << u8::BITS) | u128::from(*byte))
-}
-
-/// Serializes a small enum payload into a stack buffer and preserves its length.
-fn fixed_serde_payload(value: &impl Serialize) -> u128 {
-    let mut buffer = [0; MAX_FIXED_BYTES];
-    let serialized = postcard::to_slice(value, &mut buffer).expect("identity enum payload fits in 14 bytes");
-    bytes_payload(serialized)
 }
 
 /// Maps signed integers into `u64` while keeping small magnitudes compact.

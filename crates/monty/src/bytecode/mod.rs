@@ -23,11 +23,15 @@ pub(crate) use builder::CodeBuilder;
 pub use code::Code;
 pub use compiler::Compiler;
 #[cfg(test)]
-pub(crate) use op::opcode_fingerprint;
-pub(crate) use op::{NAME_CALLABLE, NAME_GLOBAL_ONLY, Opcode};
+pub(crate) use op::opcode_operand_shapes_fingerprint;
+pub(crate) use op::{
+    IMPORT_STAR_LOAD, IMPORT_STAR_NAMES, NAME_CALLABLE, NAME_GLOBAL_ONLY, NAME_REQUIRE_BINDING, Opcode,
+};
 pub(crate) use vm::{
-    CallResult, ContainsVM, FrameGlobals, FrameNamespace, MissingNames, ModuleCache, PendingImport,
-    PendingLookupEffect, RecursionToken, RunReentryGuard, unpack_exact,
+    CallResult, ContainsVM, ExecutionState, FrameGlobals, FrameNamespace, Generator, LEGACY_COROUTINE_DUMP_VERSION,
+    LazyImports, MissingNames, ModuleCache, PendingImport, PendingLookupEffect, PyCoroutineImpl, PyGeneratorImpl,
+    RecursionToken, RunReentryGuard, SnapshotDumpRef, SuspendedExecution, compile_iteration_catcher,
+    release_legacy_coroutines, unpack_exact,
 };
 pub use vm::{FrameExit, VM, VMSnapshot};
 

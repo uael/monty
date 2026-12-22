@@ -33,12 +33,15 @@ pub struct Code {
     ///
     /// A session interns strings for its whole life, so its IDs outgrow `u16`;
     /// this table bounds an operand by the names one body uses, as CPython's `co_names`.
+    /// A dump older than the table holds none, and its operands are the session IDs themselves.
+    #[serde(rename = "I", default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<StringId>,
 
     /// Session function IDs indexed by the `u16` operands of `MakeFunction` and `MakeClosure` in this body.
     ///
     /// A session keeps every function it compiles, so its IDs outgrow `u16`; this table bounds an operand by the
-    /// functions one body defines.
+    /// functions one body defines. A dump older than the table holds none, as for `names`.
+    #[serde(rename = "D", default, skip_serializing_if = "Vec::is_empty")]
     functions: Vec<FunctionId>,
 
     /// Source location table for tracebacks, sorted by bytecode offset.
@@ -64,18 +67,6 @@ pub struct Code {
     #[serde(rename = "N")]
     local_names: Vec<StringId>,
 
-    /// Whether this body contains a `yield`, making calls to it build a
-    /// generator rather than running it.
-    ///
-    /// A property of the compiled code, the way CPython's `CO_GENERATOR` is:
-    /// [`CodeBuilder`](crate::bytecode::builder::CodeBuilder) raises it when it
-    /// emits [`Opcode::Yield`](crate::bytecode::op::Opcode::Yield), so it cannot
-    /// drift from the instructions it describes.
-    #[serde(default)]
-    is_generator: bool,
-    /// Whether the body awaits; see [`Code::is_coroutine`].
-    is_coroutine: bool,
-
     /// Whether the source ran under `from __future__ import annotations`: its
     /// definitions store PEP 563 strings, and `exec()` here inherits the flag.
     #[serde(rename = "U", default, skip_serializing_if = "Not::not")]
@@ -94,8 +85,6 @@ impl Code {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            false,
-            false,
         )
     }
 
@@ -103,7 +92,6 @@ impl Code {
     ///
     /// This is typically called by `CodeBuilder::build()` after compilation.
     #[must_use]
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         bytecode: Vec<u8>,
         constants: Vec<Value>,
@@ -112,8 +100,6 @@ impl Code {
         location_table: Vec<LocationEntry>,
         exception_table: Vec<ExceptionEntry>,
         local_names: Vec<StringId>,
-        is_generator: bool,
-        is_coroutine: bool,
     ) -> Self {
         Self {
             bytecode,
@@ -123,24 +109,8 @@ impl Code {
             location_table,
             exception_table,
             local_names,
-            is_generator,
-            is_coroutine,
             future_annotations: false,
         }
-    }
-
-    /// Whether this body awaits, so a snippet compiled with
-    /// `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` hands back a coroutine rather than
-    /// running where it stands, as CPython's `CO_COROUTINE` decides.
-    #[must_use]
-    pub fn is_coroutine(&self) -> bool {
-        self.is_coroutine
-    }
-
-    /// Whether this body yields, so calling it builds a generator.
-    #[must_use]
-    pub fn is_generator(&self) -> bool {
-        self.is_generator
     }
 
     /// Marks the code as compiled under `from __future__ import annotations`.
@@ -170,17 +140,29 @@ impl Code {
     }
 
     /// Returns the name a name operand indexes.
+    ///
+    /// A body with no name table emits no name operand, so a name operand of such a body comes
+    /// from a dump older than the table, whose operand is the session ID itself.
     /// Panics for an index not produced by this code's compiler.
     #[must_use]
     pub fn name(&self, index: u16) -> StringId {
-        self.names[usize::from(index)]
+        if self.names.is_empty() {
+            StringId::from_index(index)
+        } else {
+            self.names[usize::from(index)]
+        }
     }
 
-    /// Returns the function a `MakeFunction` or `MakeClosure` operand indexes.
+    /// Returns the function a `MakeFunction` or `MakeClosure` operand indexes, read as
+    /// [`name`](Self::name) reads a name operand.
     /// Panics for an index not produced by this code's compiler.
     #[must_use]
     pub fn function(&self, index: u16) -> FunctionId {
-        self.functions[usize::from(index)]
+        if self.functions.is_empty() {
+            FunctionId::from_index(index)
+        } else {
+            self.functions[usize::from(index)]
+        }
     }
 
     /// Returns the local variable name for a given slot index.
@@ -222,11 +204,7 @@ impl Code {
 
     /// Finds an exception handler for the given bytecode offset.
     ///
-    /// Searches the exception table for an entry whose protected range contains
-    /// the given offset. Returns the first (innermost) matching handler, since
-    /// entries are ordered innermost-first for nested try blocks.
-    ///
-    /// Returns `None` if no handler covers this offset.
+    /// Entries are ordered innermost-first.
     #[must_use]
     pub fn find_exception_handler(&self, offset: u32) -> Option<&ExceptionEntry> {
         self.exception_table.iter().find(|entry| entry.contains(offset))
@@ -244,8 +222,6 @@ impl Clone for Code {
             location_table: self.location_table.clone(),
             exception_table: self.exception_table.clone(),
             local_names: self.local_names.clone(),
-            is_generator: self.is_generator,
-            is_coroutine: self.is_coroutine,
             future_annotations: self.future_annotations,
         }
     }
@@ -310,9 +286,7 @@ impl LocationEntry {
     }
 }
 
-/// Whether a handler reads the exception value from the operand stack.
-/// Pushing it for a cleanup handler that only re-raises is wasted work on
-/// every level an exception propagates through.
+/// How an exception transfers control to the handler's target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HandlerKind {
     /// `except` dispatch and `with`, which read the value off the stack.
@@ -370,7 +344,7 @@ pub struct ExceptionEntry {
     #[serde(rename = "C")]
     exception_stack_count: u16,
 
-    /// Whether the handler wants the exception on the operand stack.
+    /// Which exceptions this handler accepts and how it receives them.
     kind: HandlerKind,
 }
 
@@ -395,10 +369,10 @@ impl ExceptionEntry {
         }
     }
 
-    /// Whether the VM must push the exception value before entering the handler.
+    /// How the target receives the exception after stack cleanup.
     #[must_use]
-    pub fn pushes_exception(&self) -> bool {
-        matches!(self.kind, HandlerKind::Consuming)
+    pub fn kind(&self) -> HandlerKind {
+        self.kind
     }
 
     /// Returns the handler bytecode offset.

@@ -3,10 +3,15 @@
 use monty::MontyRepl;
 use monty_types::{CompileOptions, PrintWriter, ResourceLimits, ResourceTracker};
 
-const CODE: &str = "class A:\n    pass\nasync def gates():\n    pass\ndef f():\n    pass\nc = gates()\n[repr(A()), repr(c), repr(f)]";
+const CODE: &str =
+    "class A:\n    pass\nasync def gates():\n    pass\ndef f():\n    pass\nc = gates()\n[repr(A()), repr(c), repr(f)]";
 
 fn repl() -> MontyRepl {
-    MontyRepl::new("addresses.py", ResourceTracker::new(ResourceLimits::default()), CompileOptions::default())
+    MontyRepl::new(
+        "addresses.py",
+        ResourceTracker::new(ResourceLimits::default()),
+        CompileOptions::default(),
+    )
 }
 
 fn shown(mut repl: MontyRepl) -> String {

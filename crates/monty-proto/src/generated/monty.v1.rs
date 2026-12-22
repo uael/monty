@@ -288,6 +288,24 @@ pub struct Type {
     /// for a sandbox class.
     #[prost(message, optional, tag = "5")]
     pub attrs: ::core::option::Option<crate::WireNodePairs>,
+    /// How the sandbox compares instances with `==`, so a host proxy can follow
+    /// it. Only the worker sets it, for sandbox classes; the zero value (and an
+    /// older worker's absent field) means identity.
+    #[prost(enumeration = "ClassEq", tag = "6")]
+    pub eq: i32,
+    /// The fields a CLASS_EQ_FIELDS rule compares, in order; empty otherwise.
+    #[prost(string, repeated, tag = "7")]
+    pub eq_fields: crate::budgeted_prost::alloc::vec::Vec<
+        crate::budgeted_prost::alloc::string::String,
+    >,
+    /// How the sandbox hashes instances; zero means identity, as for `eq`.
+    #[prost(enumeration = "ClassHash", tag = "8")]
+    pub hash: i32,
+    /// The fields a CLASS_HASH_FIELDS rule hashes, in order; empty otherwise.
+    #[prost(string, repeated, tag = "9")]
+    pub hash_fields: crate::budgeted_prost::alloc::vec::Vec<
+        crate::budgeted_prost::alloc::string::String,
+    >,
 }
 /// A class instance crossing the sandbox boundary. Host-backed instances route
 /// method calls and lazy attribute lookups back to the real object by uuid
@@ -703,13 +721,13 @@ pub mod ext_function_result {
         /// suspension; the worker computes it from its retained call payload.
         #[prost(message, tag = "5")]
         NotHandled(super::Unit),
-        /// The module's `.py` file, answering an `import` call with a non-empty
-        /// `search_path`; the worker runs it as the module.
+        /// Answers an Import or ImportStubs.file with a non-empty search_path.
+        /// Import runs a `.py` file; ImportStubs.file reads `.pyi` or `.py` without running it.
         #[prost(message, tag = "6")]
         ModuleFile(super::ModuleFile),
     }
 }
-/// A module's file found on an `import` call's search path.
+/// A module's file found on a virtual search path.
 #[derive(Clone, PartialEq, Eq, Hash, crate::budgeted_prost::Message)]
 #[prost(prost_path = "crate::budgeted_prost")]
 pub struct ModuleFile {
@@ -751,7 +769,7 @@ pub struct ClientRequest {
     /// from. Purely additive context: the worker's execution of the request must
     /// not depend on it, and it is absent whenever the client is not tracing.
     #[prost(string, optional, tag = "20")]
-    pub trace_parent: ::core::option::Option<
+    pub traceparent: ::core::option::Option<
         crate::budgeted_prost::alloc::string::String,
     >,
     #[prost(
@@ -878,6 +896,10 @@ pub struct Configure {
     /// `StreamedCalls` on must clear it before forwarding.
     #[prost(bool, tag = "17")]
     pub accepts_streamed_calls: bool,
+    /// Bind common stdlib modules with `lazy import` before the session's first feed.
+    /// Omitted or false skips the prelude; pool clients send true by default.
+    #[prost(bool, tag = "18")]
+    pub import_prelude: bool,
     /// The session's first request, so that one round trip opens the session and
     /// runs it. If the `Configure` is refused, the request does not run and the
     /// reply is `SessionRefused`; otherwise the reply is the request's own,
@@ -936,6 +958,9 @@ pub struct Feed {
     /// suspend like any call, for a client that answers every call itself.
     #[prost(bool, tag = "7")]
     pub stream_async_calls: bool,
+    /// Allow the file-search form of ImportStubs before type checking this feed.
+    #[prost(bool, tag = "8")]
+    pub resolve_type_check_imports: bool,
 }
 /// Ends a pending suspension by raising `exception` uncatchably at its site.
 /// The session returns ready in an `Error` event. Hosts use this to stop a feed,
@@ -1116,6 +1141,15 @@ pub struct WorkerEvent {
     /// reply, when it carries one). Local CPU-mode clients require this.
     #[prost(enumeration = "ExecutionClock", optional, tag = "30")]
     pub execution_clock: ::core::option::Option<i32>,
+    /// W3C `traceparent` of the sender's span for this suspension, set by a
+    /// server that exports its own telemetry on `FunctionCall`, `OsCall`,
+    /// `NameLookup` and `ResolveFutures`, so the host's work answering it joins
+    /// that span. Purely additive context: handling of the event must not depend
+    /// on it, a malformed value is ignored, and a worker never sets it.
+    #[prost(string, optional, tag = "31")]
+    pub traceparent: ::core::option::Option<
+        crate::budgeted_prost::alloc::string::String,
+    >,
     #[prost(
         oneof = "worker_event::Kind",
         tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
@@ -1227,7 +1261,7 @@ pub struct OsCall {
     pub position: ::core::option::Option<SourceRange>,
     #[prost(
         oneof = "os_call::Call",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36"
     )]
     pub call: ::core::option::Option<os_call::Call>,
 }
@@ -1247,6 +1281,16 @@ pub mod os_call {
         #[prost(string, tag = "1")]
         pub path: crate::budgeted_prost::alloc::string::String,
         #[prost(bytes = "vec", tag = "2")]
+        pub data: crate::budgeted_prost::alloc::vec::Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, crate::budgeted_prost::Message)]
+    #[prost(prost_path = "crate::budgeted_prost")]
+    pub struct WriteBytesAt {
+        #[prost(string, tag = "1")]
+        pub path: crate::budgeted_prost::alloc::string::String,
+        #[prost(uint64, tag = "2")]
+        pub offset: u64,
+        #[prost(bytes = "vec", tag = "3")]
         pub data: crate::budgeted_prost::alloc::vec::Vec<u8>,
     }
     #[derive(Clone, PartialEq, Eq, Hash, crate::budgeted_prost::Message)]
@@ -1385,14 +1429,19 @@ pub mod os_call {
             crate::budgeted_prost::alloc::string::String,
         >,
     }
-    /// The argument of `OsCall.import_stubs`, in source order.
+    /// Ask for host module declarations or search for one module's typing file.
     #[derive(Clone, PartialEq, Eq, Hash, crate::budgeted_prost::Message)]
     #[prost(prost_path = "crate::budgeted_prost")]
     pub struct ImportStubs {
+        /// Host module names, in source order. Empty when searching for a file.
         #[prost(string, repeated, tag = "1")]
         pub modules: crate::budgeted_prost::alloc::vec::Vec<
             crate::budgeted_prost::alloc::string::String,
         >,
+        /// The same virtual search path as Import, but prefer .pyi to .py.
+        /// Only sent to clients that set Feed.resolve_type_check_imports.
+        #[prost(message, optional, tag = "2")]
+        pub file: ::core::option::Option<Import>,
     }
     /// The host object `OsCall.get_type_hints` asks about.
     #[derive(Clone, PartialEq, Eq, Hash, crate::budgeted_prost::Message)]
@@ -1528,6 +1577,9 @@ pub mod os_call {
         /// Create a new empty file; an existing entry must never be opened or replaced.
         #[prost(message, tag = "35")]
         CreateExclusive(CreateExclusive),
+        /// Overwrite a range in an existing regular file, without truncation.
+        #[prost(message, tag = "36")]
+        WriteBytesAt(WriteBytesAt),
     }
 }
 /// Suspension: the sandbox read an undefined name — typically probing whether
@@ -1703,6 +1755,102 @@ impl TypeOrigin {
             "TYPE_ORIGIN_BUILTIN" => Some(Self::Builtin),
             "TYPE_ORIGIN_SANDBOX" => Some(Self::Sandbox),
             "TYPE_ORIGIN_HOST" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+/// How a class's instances compare with `==` in the sandbox. A host cannot run
+/// sandbox code, so only rules it can replay exactly carry detail. A value this
+/// peer does not know reads as CUSTOM.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    crate::budgeted_prost::Enumeration
+)]
+#[prost(prost_path = "crate::budgeted_prost")]
+#[repr(i32)]
+pub enum ClassEq {
+    /// No `__eq__`: equal only to the same object.
+    Identity = 0,
+    /// A `@dataclass`-generated `__eq__`: equal to an instance of the same class
+    /// whose `eq_fields` are all `==`.
+    Fields = 1,
+    /// A user-defined `__eq__`.
+    Custom = 2,
+}
+impl ClassEq {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Identity => "CLASS_EQ_IDENTITY",
+            Self::Fields => "CLASS_EQ_FIELDS",
+            Self::Custom => "CLASS_EQ_CUSTOM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLASS_EQ_IDENTITY" => Some(Self::Identity),
+            "CLASS_EQ_FIELDS" => Some(Self::Fields),
+            "CLASS_EQ_CUSTOM" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+/// How a class's instances hash in the sandbox. A value this peer does not
+/// know reads as CUSTOM.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    crate::budgeted_prost::Enumeration
+)]
+#[prost(prost_path = "crate::budgeted_prost")]
+#[repr(i32)]
+pub enum ClassHash {
+    /// No `__hash__` and no `__eq__`: hashed by identity.
+    Identity = 0,
+    /// A `@dataclass`-generated `__hash__` over `hash_fields`.
+    Fields = 1,
+    /// `__hash__ = None`, explicit or implied by defining `__eq__`.
+    Unhashable = 2,
+    /// A user-defined `__hash__`.
+    Custom = 3,
+}
+impl ClassHash {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Identity => "CLASS_HASH_IDENTITY",
+            Self::Fields => "CLASS_HASH_FIELDS",
+            Self::Unhashable => "CLASS_HASH_UNHASHABLE",
+            Self::Custom => "CLASS_HASH_CUSTOM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLASS_HASH_IDENTITY" => Some(Self::Identity),
+            "CLASS_HASH_FIELDS" => Some(Self::Fields),
+            "CLASS_HASH_UNHASHABLE" => Some(Self::Unhashable),
+            "CLASS_HASH_CUSTOM" => Some(Self::Custom),
             _ => None,
         }
     }

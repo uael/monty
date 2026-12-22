@@ -7,7 +7,7 @@
 import { availableParallelism } from 'node:os'
 import { NativePool } from '../native-addon.js'
 import { findMontyBinary } from './binary.js'
-import { MontyConfigurationError, MontyConnectError } from './errors.js'
+import { MontyConfigurationError, MontyConnectError, MontyRefusedError } from './errors.js'
 import type { StartTurn } from './native.js'
 import {
   type AssertMessageAnnotations,
@@ -33,6 +33,12 @@ export interface MontyOptions {
    * only prewarms: it replaces a departed worker only for a waiting checkout.
    */
   minProcesses?: number
+  /**
+   * Idle workers kept ready beyond those checked out (default 0): each one a
+   * checkout takes is replaced in the background. They share `maxProcesses`
+   * with checked-out workers, and a larger `preWarm` rejects `create()`.
+   */
+  preWarm?: number
   /** Worker cap; checkouts beyond it wait (default: CPU count). */
   maxProcesses?: number
   /**
@@ -84,6 +90,13 @@ export interface CheckoutOptions {
   limits?: ResourceLimits
   /** Type-check each fed snippet before executing it (default false). */
   typeCheck?: boolean
+  /**
+   * Start the session with a `lazy import` of
+   * [common modules](https://pydantic.dev/docs/monty/limitations/modules/#import-prelude) such as `json`, each loaded
+   * on first use of its name (default true). `inputs` and assignments rebind those names; `externalLookup` is not
+   * asked for a name while its prelude binding stands. Set to false to require explicit imports.
+   */
+  importPrelude?: boolean
   /** Global type-checking stubs. Supply module stubs through `ExternalModule.stubs` in `externalModules`. */
   typeCheckStubs?: string
   /**
@@ -182,13 +195,14 @@ export class Monty {
     this.native = native
   }
 
-  /** Creates the pool and prewarms `minProcesses` workers. */
+  /** Creates the pool and starts the larger of `minProcesses` and `preWarm` workers. */
   static async create(options: MontyOptions = {}): Promise<Monty> {
     const maxCheckoutsPerWorker = resolveMaxCheckouts(options.maxCheckoutsPerWorker)
     const native = new NativePool({
       binaryPath: findMontyBinary(options.binaryPath),
       minProcesses: options.minProcesses ?? 1,
       maxProcesses: options.maxProcesses ?? availableParallelism(),
+      ...(options.preWarm !== undefined ? { preWarm: options.preWarm } : {}),
       executionClock: options.executionClock,
       ...(options.checkoutTimeout !== undefined ? { checkoutTimeoutMs: options.checkoutTimeout * 1000 } : {}),
       ...(options.requestTimeout !== undefined ? { requestTimeoutMs: options.requestTimeout * 1000 } : {}),
@@ -237,20 +251,28 @@ export class Monty {
 
 /**
  * Starts a native pool: `MontyConnectError` when a remote URL cannot be used,
+ * `MontyRefusedError` when the server refuses a pre-warmed session,
  * `MontyConfigurationError` for invalid pool settings, and a plain `Error`
- * when a worker cannot be spawned.
+ * for any other failure, such as a worker that cannot be spawned.
+ * `preWarmMetadata` supplies the metadata of each session a remote pool pre-warms.
  */
-export async function startPool(native: NativePool): Promise<void> {
-  const turn = (await native.start()) as StartTurn
+export async function startPool(
+  native: NativePool,
+  preWarmMetadata?: () => Promise<{ name: string; value: string }[]>,
+): Promise<void> {
+  const turn = (await native.start(preWarmMetadata)) as StartTurn
   switch (turn.kind) {
     case 'ok':
       return
     case 'connect':
       throw new MontyConnectError(turn.message, turn)
+    case 'refused':
+      throw new MontyRefusedError(turn.message, turn)
     case 'configuration':
       throw new MontyConfigurationError(turn.message)
-    case 'protocol':
-      throw new Error(turn.message)
+    default:
+      // never resolve on a failure this switch does not name
+      throw new Error((turn as { message?: string }).message ?? `the pool failed to start: ${turn.kind}`)
   }
 }
 
@@ -264,6 +286,7 @@ export function nativeCheckoutOptions(options: CheckoutOptions): Record<string, 
     scriptName: options.scriptName ?? 'main.py',
     ...(options.limits !== undefined ? { limits: options.limits } : {}),
     typeCheck: options.typeCheck ?? false,
+    importPrelude: options.importPrelude ?? true,
     ...(options.typeCheckStubs !== undefined ? { typeCheckStubs: options.typeCheckStubs } : {}),
     ...(options.typeCheckFormat !== undefined ? { typeCheckFormat: options.typeCheckFormat } : {}),
     ...(options.typeCheckColor !== undefined ? { typeCheckColor: options.typeCheckColor } : {}),

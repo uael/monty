@@ -1,17 +1,13 @@
 //! Implementation of the isinstance() builtin function.
 
-use super::{Builtins, BuiltinsFunctions};
 use crate::{
     args::ArgValues,
     bytecode::VM,
     defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunResult},
-    heap::{HeapData, HeapId, HeapRead, HeapReadOutput},
+    heap::{HeapData, HeapRead, HeapReadOutput},
     intern::StaticStrings,
-    types::{
-        PyTrait, Tuple, Type,
-        instance::{class_chain, instance_builtin_exc},
-    },
+    types::{PyTrait, Tuple, Type, TypeRef},
     value::Value,
 };
 
@@ -28,135 +24,105 @@ pub fn builtin_isinstance(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> 
 
 /// Checks if `obj` matches a single classinfo entry.
 ///
-/// Supports:
-/// - Single builtin types: `isinstance(x, int)`
-/// - Exception types and their hierarchy: `isinstance(err, LookupError)`
-/// - User-defined classes: `isinstance(obj, Foo)`, walking the instance's class
-///   chain
-/// - Host classes: `isinstance(obj, Point)` for a `HostClassType` (exact class
-///   id; the host sends no bases)
-/// - The abstract base classes of `collections.abc`: `isinstance(x, Iterable)`,
-///   answered from what the value is; see [`abc_instance`]
-/// - Tuples (possibly nested) of the above
+/// A type (native or a class) matches when `type(obj)` is it or inherits from
+/// it; a tuple or a union matches when any member does, tested in order.
 pub(crate) fn isinstance_check(obj: &Value, classinfo: &Value, vm: &mut VM<'_>) -> RunResult<bool> {
+    if let Some(class) = TypeRef::from_value(classinfo, vm.heap) {
+        return Ok(instance_of(obj, class, vm));
+    }
     match classinfo {
-        Value::Builtin(Builtins::Type(t)) => Ok(obj.py_type(vm).is_instance_of((*t).into())),
-        // A sandbox exception class's instance matches through the builtin
-        // ancestor its class resolved at creation.
-        Value::Builtin(Builtins::ExcType(handler_type)) => Ok(match instance_builtin_exc(obj, vm) {
-            Some(ancestor) => ancestor.is_subclass_of(*handler_type),
-            None => matches!(obj.py_type(vm), Type::Exception(exc_type) if exc_type.is_subclass_of(*handler_type)),
-        }),
-        // A user-defined class: true for an instance of it or of a subclass.
-        Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::Class(_)) => Ok(instance_of_class(obj, *id, vm)),
-        // A `collections.namedtuple` class, matched by the instance's `class_id`.
-        Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::NamedTupleClass(_)) => {
-            Ok(instance_of_namedtuple_class(obj, *id, vm))
-        }
-        Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::HostClassType(_)) => {
-            Ok(instance_of_host_class(obj, *id, vm))
-        }
         Value::Ref(id) if let HeapReadOutput::Tuple(tuple) = vm.heap.read(*id) => {
             isinstance_check_tuple(obj, &tuple, vm)
         }
+        Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::GenericAlias(alias) if alias.is_literal()) => {
+            Err(ExcType::subscripted_generic_check())
+        }
         Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::GenericAlias(_)) => {
             Err(ExcType::isinstance_parameterized_generic())
-        }
-        Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::LiteralGenericAlias(_)) => {
-            Err(ExcType::type_error_subscripted_generic_check())
         }
         // `int | None`: true when any member matches, tested in order.
         Value::Ref(id) if let HeapData::Union(union) = vm.heap.get(*id) => {
             let args = union.args(vm.heap);
             defer_drop!(args, vm);
-            let Some(HeapReadOutput::Tuple(members)) = args.read_heap(vm) else {
+            let Some(members) = args.read_as::<Tuple>(vm.heap) else {
                 unreachable!("Union::args is always a tuple")
             };
             isinstance_check_tuple(obj, &members, vm)
         }
-        // `type` is a builtin function here rather than the class object, but
-        // it is still the class every class is an instance of, which is what
-        // `isinstance(x, type)` asks; see `limitations/builtins.md`.
-        Value::Builtin(Builtins::Function(BuiltinsFunctions::Type)) => Ok(obj.py_type(vm).is_instance_of(Type::Type)),
-        // An abstract base class of `collections.abc`, which is a marker here
-        // rather than a class; see [`abc_instance`].
         Value::Marker(marker) => abc_instance(obj, marker.0, vm),
         _ => Err(ExcType::isinstance_arg2_error()),
     }
 }
 
-/// Whether `obj` is an instance of one of the abstract base classes
-/// `collections.abc` and `typing` export.
+/// Whether `obj` is an instance of an abstract base class of `collections.abc`, which is a marker here.
 ///
-/// CPython answers these through `__subclasshook__` and a registry, neither of
-/// which Monty has, so each one is answered from what the value is. The seven
-/// below are the ones a real type stands behind; every other marker is no class
-/// to test against and raises as it did before. See `limitations/collections.md`.
+/// CPython answers through `__subclasshook__` and a registry, which Monty lacks, so each one is answered from
+/// what the value is. Any other marker is no class to test against.
 fn abc_instance(obj: &Value, marker: StaticStrings, vm: &mut VM<'_>) -> RunResult<bool> {
-    let held = obj.py_type(vm);
+    let held = obj.py_type(vm).native();
     Ok(match marker {
-        // The same answer `callable()` gives, which leaves out an instance of
-        // a class with a `__call__`: Monty dispatches none.
         StaticStrings::Callable => obj.is_callable(vm),
-        StaticStrings::CoroutineType => held == Type::Coroutine,
-        StaticStrings::Generator => held == Type::Generator,
+        StaticStrings::CoroutineType => held == Some(Type::Coroutine),
+        StaticStrings::Generator => held == Some(Type::WalkGenerator),
         StaticStrings::Iterable => obj.py_is_iterable(vm),
         StaticStrings::IteratorType => obj.py_is_iterator(vm),
-        StaticStrings::Mapping => matches!(held, Type::Dict | Type::DefaultDict | Type::Counter),
+        StaticStrings::Mapping => matches!(held, Some(Type::Dict | Type::DefaultDict | Type::Counter)),
         StaticStrings::Sequence => matches!(
             held,
-            Type::Str | Type::Bytes | Type::List | Type::Tuple | Type::NamedTuple | Type::Range | Type::Deque
+            Some(Type::Str | Type::Bytes | Type::List | Type::Tuple | Type::NamedTuple | Type::Range | Type::Deque)
         ),
         _ => return Err(ExcType::isinstance_arg2_error()),
     })
 }
 
-/// Whether `obj` is a host instance whose class entry is `class_id` (exact
-/// class only: the host never sends bases, so subclasses are unknown).
-fn instance_of_host_class(obj: &Value, class_id: HeapId, vm: &VM<'_>) -> bool {
-    matches!(obj, Value::Ref(obj_id) if matches!(vm.heap.get(*obj_id), HeapData::HostClass(hc) if hc.class_id() == class_id))
-}
-
-/// Whether `obj` is an instance of `class_id` or of one of its subclasses.
-///
-/// An instance is usually an [`Instance`](crate::types::Instance); an instance
-/// of a class that inherits `str` is a string carrying its class instead, and
-/// answers from the same chain.
-fn instance_of_class(obj: &Value, class_id: HeapId, vm: &VM<'_>) -> bool {
-    let Value::Ref(obj_id) = obj else { return false };
-    let own_class = match vm.heap.get(*obj_id) {
-        HeapData::Instance(inst) => inst.class(),
-        HeapData::Str(value) => match value.class() {
-            Some(own_class) => own_class,
-            None => return false,
-        },
-        _ => return false,
-    };
-    class_chain(own_class, vm).contains(&class_id)
-}
-
-/// Whether `obj` is a namedtuple instance built from the class `class_id`.
-///
-/// Instances created by Monty internally (`sys.version_info`, host imports)
-/// carry no `class_id`, so they never match a factory class.
-fn instance_of_namedtuple_class(obj: &Value, class_id: HeapId, vm: &VM<'_>) -> bool {
-    matches!(obj, Value::Ref(obj_id) if matches!(vm.heap.get(*obj_id), HeapData::NamedTuple(nt) if nt.class_id() == Some(class_id)))
+/// Whether `obj` is an instance of `class` or of a subclass of it.
+fn instance_of(obj: &Value, class: TypeRef, vm: &VM<'_>) -> bool {
+    obj.py_class(vm).is_subclass_of(class, vm.heap)
 }
 
 /// Recursively walks a tuple of classinfo entries.
-///
-/// Each entry is answered by [`isinstance_check`], so the two can never drift:
-/// an entry is read out of the tuple and owned for the length of its check,
-/// because the check needs the VM and the tuple is in the heap it holds.
 fn isinstance_check_tuple<'h>(obj: &Value, tuple: &HeapRead<'h, Tuple>, vm: &mut VM<'h>) -> RunResult<bool> {
     let len = tuple.get(vm.heap).as_slice().len();
     let mut guard = vm.recursion_guard()?;
     let vm = &mut *guard;
     for i in 0..len {
-        let entry = tuple.get(vm.heap).as_slice()[i].clone_with_heap(vm.heap);
-        defer_drop!(entry, vm);
-        if isinstance_check(obj, entry, vm)? {
-            return Ok(true);
+        // Each entry may walk the whole MRO, so a long flat tuple needs polling too.
+        vm.heap.tracker().check_time_every(i)?;
+        let item = &tuple.get(vm.heap).as_slice()[i];
+        if let Some(class) = TypeRef::from_value(item, vm.heap) {
+            if instance_of(obj, class, vm) {
+                return Ok(true);
+            }
+            continue;
+        }
+        match item {
+            Value::Ref(nested_id) if let HeapReadOutput::Tuple(nested) = vm.heap.read(*nested_id) => {
+                // A tuple can hold itself many times over, so walking nested
+                // tuples is exponential in their depth: bound it by time.
+                vm.heap.tracker().check_time()?;
+                if isinstance_check_tuple(obj, &nested, vm)? {
+                    return Ok(true);
+                }
+            }
+            Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::GenericAlias(_)) => {
+                return Err(ExcType::isinstance_parameterized_generic());
+            }
+            Value::Ref(id) if let HeapData::Union(union) = vm.heap.get(*id) => {
+                let args = union.args(vm.heap);
+                defer_drop!(args, vm);
+                let Some(members) = args.read_as::<Tuple>(vm.heap) else {
+                    unreachable!("Union::args is always a tuple")
+                };
+                if isinstance_check_tuple(obj, &members, vm)? {
+                    return Ok(true);
+                }
+            }
+            Value::Marker(marker) => {
+                if abc_instance(obj, marker.0, vm)? {
+                    return Ok(true);
+                }
+            }
+            _ => return Err(ExcType::isinstance_arg2_error()),
         }
     }
     Ok(false)

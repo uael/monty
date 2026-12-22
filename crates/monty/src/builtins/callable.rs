@@ -1,14 +1,30 @@
-//! The `callable()` builtin.
+//! Implementation of the callable() builtin function.
 
-use crate::{args::ArgValues, bytecode::VM, defer_drop, exception_private::RunResult, value::Value};
+use monty_types::ExcType;
 
-/// `callable(object)`: whether calling `object` would dispatch to something.
+use crate::{
+    args::ArgValues,
+    bytecode::VM,
+    defer_drop,
+    exception_private::{ExcTypeExt, RunResult},
+    value::Value,
+};
+
+/// Implementation of `callable(obj, /)`.
 ///
-/// Monty does not dispatch `__call__`, so an instance of a sandbox class that
-/// defines one answers `False` where CPython answers `True`; see
-/// `limitations/classes.md`.
-pub(crate) fn builtin_callable(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
-    let value = args.get_one_arg("callable", vm.heap)?;
-    defer_drop!(value, vm);
-    Ok(Value::Bool(value.is_callable(vm)))
+/// Returns `True` if the object argument appears callable, `False` if not.
+/// If this returns `True`, it is still possible that a call fails, but if
+/// it returns `False`, calling `obj` will never succeed.
+///
+/// Signature: `callable(obj, /)`
+pub fn builtin_callable(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
+    let positional = args.into_pos_only("callable", vm.heap)?;
+    defer_drop!(positional, vm);
+
+    let object = match positional.as_slice() {
+        [object] => object,
+        other => return Err(ExcType::type_error_arg_count("callable", 1, other.len())),
+    };
+
+    Ok(Value::Bool(object.is_callable(vm)))
 }

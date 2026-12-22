@@ -14,6 +14,7 @@ use std::{
 
 #[cfg(any(unix, windows))]
 use cpu_time::ThreadTime;
+use insta::{allow_duplicates, assert_snapshot};
 use monty::{MontyRepl, MontyRun, RunProgress};
 use monty_types::{
     CompileOptions, ExcType, MontyException, MontyObject, NameLookupResult, PrintWriter, PrintWriterCallback,
@@ -235,8 +236,7 @@ result
     );
 }
 
-/// `map()` must contextually drop earlier heap results when a later callback
-/// raises instead of leaking the native output vector.
+/// Collecting a map must release earlier heap results when a later callback raises.
 #[test]
 #[cfg(feature = "ref-count-return")]
 fn map_callback_error_drops_prior_heap_results() {
@@ -247,9 +247,10 @@ def build(value):
     return [value]
 
 try:
-    map(build, [1, 2])
-except ValueError:
-    pass
+    list(map(build, [1, 2]))
+    assert False, 'expected callback error'
+except ValueError as exc:
+    assert str(exc) == 'stop'
 
 result = 'done'
 result
@@ -260,7 +261,7 @@ result
     assert_eq!(output.unreachable, Vec::<String>::new());
 }
 
-/// The two-iterable fast path owns the first argument while advancing the
+/// A two-source map owns the first argument while advancing the
 /// second iterator. If that iterator raises, the first value must be dropped.
 #[test]
 #[cfg(feature = "ref-count-return")]
@@ -277,9 +278,10 @@ def combine(a, b):
     return (a, b)
 
 try:
-    map(combine, [[1]], RaisingIterator())
-except ValueError:
-    pass
+    next(map(combine, [[1]], RaisingIterator()))
+    assert False, 'expected second iterator to raise'
+except ValueError as exc:
+    assert str(exc) == 'stop'
 
 result = 'done'
 result
@@ -290,8 +292,7 @@ result
     assert_eq!(output.unreachable, Vec::<String>::new());
 }
 
-/// The generic multi-iterable path accumulates arguments in a native vector.
-/// A later iterator error must drop every value already collected for the call.
+/// A later iterator error must release all arguments already collected for the callback.
 #[test]
 #[cfg(feature = "ref-count-return")]
 fn map_later_iterator_error_drops_current_arguments() {
@@ -307,9 +308,10 @@ def combine(a, b, c):
     return (a, b, c)
 
 try:
-    map(combine, [[1]], [[2]], RaisingIterator())
-except ValueError:
-    pass
+    next(map(combine, [[1]], [[2]], RaisingIterator()))
+    assert False, 'expected third iterator to raise'
+except ValueError as exc:
+    assert str(exc) == 'stop'
 
 result = 'done'
 result
@@ -329,7 +331,7 @@ fn map_later_iterator_exhaustion_drops_current_arguments() {
 def combine(a, b, c):
     return a[0] + b[0] + c[0]
 
-result = map(combine, [[1], [4]], [[2], [5]], [[3]])
+result = list(map(combine, [[1], [4]], [[2], [5]], [[3]]))
 result
 ";
     let mut run = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).expect("should parse");
@@ -425,6 +427,310 @@ x
     assert!(
         exc.message().is_some_and(|m| m.contains("time limit exceeded")),
         "expected time limit error, got: {exc}"
+    );
+}
+
+/// Nested one-entry Counters expand comparisons without reaching an iterator's clock poll.
+#[test]
+fn time_limit_covers_recursive_counter_comparisons() {
+    for op in ["==", "!=", "<", "<=", ">", ">="] {
+        let code =
+            format!("from collections import Counter\nc = 1\nfor _ in range(22):\n    c = Counter(x=c)\nc {op} c");
+        let mut run = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+        let start = ThreadTime::now();
+        let error = run
+            .run(vec![], ResourceTracker::new(limits), PrintWriter::Disabled)
+            .expect_err("recursive Counter comparison must hit the deadline");
+        let elapsed = start.elapsed();
+        assert_eq!(error.exc_type(), ExcType::TimeoutError, "{op}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{op}: comparison did not stop promptly"
+        );
+    }
+}
+
+/// Shared children multiply comparison work without reaching any one walk's polling interval.
+#[test]
+fn time_limit_covers_recursive_sequence_comparisons() {
+    for (left, right) in [
+        ("[a, a]", "[b, b]"),
+        ("(a, a)", "(b, b)"),
+        ("Pair(a, a)", "Pair(b, b)"),
+        ("(a, a)", "Pair(b, b)"),
+        ("deque([a, a])", "deque([b, b])"),
+    ] {
+        for op in ["==", "<"] {
+            let code = format!(
+                "from collections import deque, namedtuple\nPair = namedtuple('Pair', 'x y')\n\
+                 a = b = float('nan')\nfor _ in range(24):\n    a, b = {left}, {right}\na {op} b"
+            );
+            let mut run = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+            let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+            let start = ThreadTime::now();
+            let error = run
+                .run(vec![], ResourceTracker::new(limits), PrintWriter::Disabled)
+                .expect_err("recursive sequence comparison must hit the deadline");
+            let elapsed = start.elapsed();
+            assert_eq!(error.exc_type(), ExcType::TimeoutError, "{left} {op} {right}");
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{left} {op} {right}: comparison did not stop promptly ({elapsed:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_print_conversions_share_a_dispatch_checkpoint() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "from functools import partial\nclass Item:\n    def __str__(self):\n        return '.'\nprint_items = partial(print, *([Item()] * 512), sep='', end='')",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+
+    repl.tracker_mut().set_max_feed_duration(Duration::from_nanos(1));
+    let mut output = String::new();
+    let exc = repl
+        .feed_run("print_items()", vec![], PrintWriter::collect_string(&mut output))
+        .unwrap_err();
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!((1..512).contains(&output.len()), "printed {} items", output.len());
+}
+
+/// Smart unions and shared children multiply work without approaching the
+/// native depth cap. The validator must poll the clock without Python frames.
+#[test]
+fn time_limit_covers_pydantic_union_validation() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        r"
+from dataclasses import dataclass
+from pydantic import TypeAdapter
+
+@dataclass
+class Node:
+    children: list['Node'] | tuple['Node', ...]
+
+node = {'children': []}
+for _ in range(12):
+    node = {'children': [node, node]}
+adapter = TypeAdapter(Node)
+",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+
+    repl.tracker_mut().set_max_feed_duration(Duration::from_millis(50));
+    let start = ThreadTime::now();
+    let exc = repl
+        .feed_run("adapter.validate_python(node)", vec![], PrintWriter::Disabled)
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the validator should notice the limit promptly, took {:?}",
+        start.elapsed()
+    );
+}
+
+/// The serializers write a shared container once per reference, so a few dozen
+/// lists doubling each other mean billions of writes with no Python frame in
+/// between: the serializer polls the clock itself.
+#[test]
+fn time_limit_covers_pydantic_serialization() {
+    for dump in ["dump_python(x)", "dump_python(x, mode='json')", "dump_json(x)"] {
+        let code = format!(
+            "from typing import Any\nfrom pydantic import TypeAdapter\nx = []\nfor _ in range(32):\n    x = [x, x]\nTypeAdapter(Any).{dump}\n"
+        );
+        let mut ex = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+        let start = ThreadTime::now();
+        let result = ex.run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout);
+        let exc = result.expect_err("should exceed time limit");
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{dump}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{dump} should notice the limit promptly, took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+/// A generic alias that names another twice is walked once per reference, so
+/// doubling `tuple[h, h]` builds exponentially many validators: the builder polls the clock.
+#[test]
+fn time_limit_covers_pydantic_schema_building() {
+    let code = "from pydantic import TypeAdapter\nh = int\nfor _ in range(40):\n    h = tuple[h, h]\nTypeAdapter(h)\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+    let start = ThreadTime::now();
+    let exc = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the builder should notice the limit promptly, took {:?}",
+        start.elapsed()
+    );
+}
+
+/// `from_exception_data` takes any number of line errors: copying, snapshotting
+/// and rendering them poll the clock, so the call itself raises rather than the
+/// next instruction after it.
+#[test]
+fn time_limit_covers_pydantic_from_exception_data() {
+    let code = "from pydantic import ValidationError\nlines = [{'type': 'missing', 'loc': (), 'input': None}] * 150_000\nValidationError.from_exception_data('T', lines)\nprint('reached')\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+    let mut output = String::new();
+    let exc = ex
+        .run(
+            vec![],
+            ResourceTracker::new(limits),
+            PrintWriter::collect_string(&mut output),
+        )
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert_eq!(output, "");
+}
+
+/// A wide `indent` is written in chunks with the clock polled between them.
+#[test]
+fn time_limit_covers_pydantic_dump_json_indent() {
+    let code = "from pydantic import TypeAdapter\nTypeAdapter(list[int]).dump_json([1], indent=200_000_000)\nprint('reached')\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+    let mut output = String::new();
+    let exc = ex
+        .run(
+            vec![],
+            ResourceTracker::new(limits),
+            PrintWriter::collect_string(&mut output),
+        )
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert_eq!(output, "");
+}
+
+/// Each keyword argument to a namedtuple scans its field names, so many
+/// unknown keys against many fields is quadratic work inside one call: the
+/// argument walk polls the clock.
+#[test]
+fn time_limit_covers_pydantic_namedtuple_arguments() {
+    let code = r"
+from collections import namedtuple
+from pydantic import TypeAdapter
+P = namedtuple('P', ['f%d' % i for i in range(3000)])
+TypeAdapter(P).validate_python(dict.fromkeys(['z%d' % i for i in range(300_000)]))
+";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(1500));
+    let start = ThreadTime::now();
+    let exc = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "the argument walk should notice the limit promptly, took {:?}",
+        start.elapsed()
+    );
+}
+
+/// A streamed JSON array longer than a fixed tuple is walked to the end for
+/// the error's `actual_length`, so that walk polls the clock.
+#[test]
+fn time_limit_covers_pydantic_tuple_length_count() {
+    let code = r"
+from pydantic import TypeAdapter
+TypeAdapter(tuple[()]).validate_json('[' + '0,' * 20_000_000 + '0]')
+";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(500));
+    let start = ThreadTime::now();
+    let exc = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+        .expect_err("should exceed time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the length count should notice the limit promptly, took {:?}",
+        start.elapsed()
+    );
+}
+
+/// A tuple dict key shared within itself is rendered once per reference in
+/// JSON mode, so key rendering polls the clock like values do.
+#[test]
+fn time_limit_covers_pydantic_tuple_keys() {
+    for dump in ["dump_python(x, mode='json')", "dump_json(x)"] {
+        let code = format!(
+            "from typing import Any\nfrom pydantic import TypeAdapter\nk = ()\nfor _ in range(40):\n    k = (k, k)\nx = {{k: 1}}\nTypeAdapter(Any).{dump}\n"
+        );
+        let mut ex = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(50));
+        let start = ThreadTime::now();
+        let exc = ex
+            .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+            .expect_err("should exceed time limit");
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{dump}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{dump} should notice the limit promptly, took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+/// A `ValidationError` snapshots its inputs under one budget per exception, so
+/// a shared sub-list, decimal or namedtuple repeated across the input and across
+/// line errors is cut off with `'...'` instead of being copied once per reference.
+#[test]
+fn pydantic_error_snapshots_share_one_budget() {
+    let code = r"
+from pydantic import TypeAdapter, ValidationError
+big = list(range(5000))
+try:
+    TypeAdapter(int).validate_python([big] * 3000)
+except ValidationError as e:
+    whole = e.errors()[0]['input']
+try:
+    TypeAdapter(list[int]).validate_python([big] * 3000)
+except ValidationError as e:
+    lines = e.errors()
+from collections import namedtuple
+from decimal import Decimal
+Wide = namedtuple('Wide', ['a' * 100_000])
+for shared in [Decimal('1' * 4000), Wide(1)]:
+    try:
+        TypeAdapter(int).validate_python([shared] * 3000)
+    except ValidationError as e:
+        texts = e.errors()[0]['input']
+    assert len(texts) < 2000, len(texts)
+    assert texts[-1] == '...', texts[-1]
+(len(whole), whole[0] == big, whole[-1], len(lines), lines[0]['input'] == big, lines[-1]['input'])
+";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_secs(5));
+    let result = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+        .unwrap();
+    assert_eq!(
+        result,
+        MontyObject::tuple(vec![
+            MontyObject::int(8),
+            MontyObject::bool(true),
+            MontyObject::string("..."),
+            MontyObject::int(3000),
+            MontyObject::bool(true),
+            MontyObject::string("..."),
+        ])
     );
 }
 
@@ -679,6 +985,35 @@ fn timeout_in_three_arg_pow() {
     );
 }
 
+/// Consecutive Fibonacci numbers keep Euclid's algorithm running for many steps.
+#[test]
+fn timeout_in_modular_inverse() {
+    let code = "
+def fib_pair(n):
+    if n == 0:
+        return 0, 1
+    a, b = fib_pair(n // 2)
+    c = a * (2 * b - a)
+    d = a * a + b * b
+    return (d, c + d) if n % 2 else (c, d)
+
+base, modulus = fib_pair(500_000)
+interrupt()
+pow(base, -1, modulus)
+";
+    let run = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let progress = run
+        .start(vec![], ResourceTracker::default(), PrintWriter::Stdout)
+        .unwrap();
+    let mut call = resolve_name_lookups(progress).unwrap().into_function_call().unwrap();
+    call.tracker_mut().set_max_feed_duration(Duration::from_millis(100));
+    let started = ThreadTime::now();
+    let result = call.resume(MontyObject::none(), PrintWriter::Stdout);
+    let elapsed = started.elapsed();
+    assert_eq!(result.unwrap_err().exc_type(), ExcType::TimeoutError);
+    assert!(elapsed < Duration::from_secs(2), "inverse took {elapsed:?}");
+}
+
 /// Test that `list(range(huge))` respects the time limit.
 ///
 /// The `list()` constructor drains its concrete Python iterator.
@@ -906,6 +1241,44 @@ fn timeout_in_sorted_builtin() {
     assert_timeout_in_builtin("sorted(range(10**18))", "sorted(range(10**18))");
 }
 
+#[test]
+fn timeout_in_sorted_list_and_tuple_copy() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("x = [1] * 20_000\nt = (1,) * 20_000", vec![], PrintWriter::Stdout)
+        .expect("list and tuple should build without a limit");
+
+    repl.tracker_mut().set_max_feed_duration(Duration::from_nanos(1));
+    let exc = repl
+        .feed_run("sorted(x)", vec![], PrintWriter::Stdout)
+        .expect_err("sorted(list) must hit the time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+
+    repl.tracker_mut().set_max_feed_duration(Duration::from_nanos(1));
+    let exc = repl
+        .feed_run("sorted(t)", vec![], PrintWriter::Stdout)
+        .expect_err("sorted(tuple) must hit the time limit");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+}
+
+#[test]
+fn memory_preflight_in_sorted_list_and_tuple_copy() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("x = [1] * 20_000\nt = (1,) * 20_000", vec![], PrintWriter::Stdout)
+        .expect("list and tuple should build without a limit");
+
+    *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(10_000 * 16 + 8));
+    let exc = repl
+        .feed_run("sorted(x)", vec![], PrintWriter::Stdout)
+        .expect_err("sorted(list) must hit memory preflight");
+    assert_eq!(exc.exc_type(), ExcType::MemoryError);
+
+    *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(10_000 * 16 + 8));
+    let exc = repl
+        .feed_run("sorted(t)", vec![], PrintWriter::Stdout)
+        .expect_err("sorted(tuple) must hit memory preflight");
+    assert_eq!(exc.exc_type(), ExcType::MemoryError);
+}
+
 /// Test that `min(range(huge))` respects the time limit.
 ///
 /// `min()` with a single iterable argument iterates via `for_next()`.
@@ -960,19 +1333,26 @@ fn timeout_in_str_join() {
     assert_timeout_in_builtin("' '.join(str(i) for i in range(10**18))", "str.join with generator");
 }
 
-/// Test that the insertion sort inner loop in `sorted()` respects the time limit.
+/// Test that the sort comparison loop respects the time limit.
 ///
-/// Uses reverse-sorted data to trigger worst-case O(n^2) insertion sort behavior.
-/// The sort comparison loop polls the time limit (amortized, every 64th comparison).
+/// `x.sort()` sorts in place without an iterable collection or copy phase,
+/// isolating the comparison loop which polls the time limit every 64th comparison.
 #[test]
 fn timeout_in_sorted_comparison_loop() {
-    // Build a reverse-sorted list, then sort it. Insertion sort on reverse-sorted
-    // data is O(n^2).
-    let code = r"
-x = list(range(10**6, 0, -1))
-sorted(x)
-";
-    assert_timeout_in_builtin(code, "sorted(reversed list)");
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("x = list(range(10_000, 0, -1))", vec![], PrintWriter::Stdout)
+        .expect("setup should succeed");
+    repl.tracker_mut().set_max_feed_duration(Duration::from_nanos(1));
+    let start = Instant::now();
+    let exc = repl
+        .feed_run("x.sort()", vec![], PrintWriter::Stdout)
+        .expect_err("sort comparison loop must hit the time limit");
+    let elapsed = start.elapsed();
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "should terminate promptly, took {elapsed:?}"
+    );
 }
 
 /// Test that `[1] * 10_000_000` (list repetition) respects the time limit.
@@ -1024,10 +1404,7 @@ a == b
 /// Test that a dict/set probe restarted by a mutating `__eq__` respects the
 /// time limit.
 ///
-/// Every comparison adds another colliding key whose own `__eq__` does the
-/// same, so the probe never runs out of new candidates (CPython, walking the
-/// live chain, hangs on this too). Re-entering the VM for the callback restarts
-/// the dispatch countdown, so only the probe's own `check_time()` can end it.
+/// Every comparison adds another colliding key whose own `__eq__` does the same.
 #[test]
 fn timeout_in_mutating_lookup_probe() {
     let template = r"
@@ -1192,10 +1569,116 @@ impl PrintWriterCallback for CpuConsumingOutput {
     }
 }
 
-/// A `default_factory` re-enters `run()` with a fresh dispatch countdown, so a
-/// construction whose factories are each shorter than the interval reaches no
-/// checkpoint of its own. The binder therefore polls the clock itself, like
-/// every other native loop that calls back into Python.
+/// A comparison walk must poll between callbacks, even if the intervening items are all native.
+#[test]
+fn timeout_in_deque_and_namedtuple_walks() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "\
+from collections import deque, namedtuple
+class Begin:
+    def __eq__(self, other):
+        print('entered', end='')
+        return other is None
+
+x = b'x' * 4096
+y = b'x' * 4096
+assert x is not y
+last = b'x' * 4095 + b'y'
+left = [Begin()] + [x] * 128 + [last]
+right = [None] + [y] * 129
+a, b = deque(left), deque(right)
+Wide = namedtuple('Wide', [f'f{i}' for i in range(len(left))])
+p, q = Wide(*left), Wide(*right)
+r = tuple(right)
+",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+
+    let budget = Duration::from_millis(50);
+    repl.tracker_mut().set_max_feed_duration(budget);
+    for expr in [
+        "a == b",
+        "a < b",
+        "p < q",
+        "p < r",
+        "last in a",
+        "a.index(last)",
+        "a.count(last)",
+        "a.remove(last)",
+    ] {
+        let mut printed = CpuConsumingOutput {
+            output: String::new(),
+            burn: Some(budget * 2),
+        };
+        let exc = repl
+            .feed_run(
+                &format!("{expr}\nprint('missed', end='')"),
+                vec![],
+                PrintWriter::Callback(&mut printed),
+            )
+            .expect_err("the walk must stop before returning to Python");
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{expr}: {exc}");
+        assert_eq!(printed.output, "entered", "{expr}: expected timeout between callbacks");
+    }
+}
+
+#[test]
+fn timeout_on_entry_to_native_deque_copy_and_comparison() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        r"
+from collections import deque
+from copy import deepcopy
+
+class Begin:
+    def __deepcopy__(self, memo):
+        print('entered', end='')
+        return None
+
+    def __lt__(self, other):
+        print('entered', end='')
+        return False
+
+    def __iter__(self):
+        print('missed', end='')
+        return iter([1])
+
+class End:
+    def __deepcopy__(self, memo):
+        print('missed', end='')
+        return None
+
+class Native:
+    __lt__ = min
+
+begin = Begin()
+d = deque([begin, deque([None] * 62 + [End()])])
+xs = [begin, begin, Native()]
+",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+
+    let budget = Duration::from_millis(50);
+    repl.tracker_mut().set_max_feed_duration(budget);
+    for expr in ["deepcopy(d)", "min(xs)"] {
+        let mut printed = CpuConsumingOutput {
+            output: String::new(),
+            burn: Some(budget * 2),
+        };
+        let exc = repl
+            .feed_run(expr, vec![], PrintWriter::Callback(&mut printed))
+            .unwrap_err();
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{expr}");
+        assert_eq!(printed.output, "entered", "{expr}");
+    }
+}
+
+/// Native factories must time out even when none dispatch any bytecode.
 #[test]
 fn timeout_in_dataclass_default_factories() {
     const FIELDS: usize = 200;
@@ -1207,7 +1690,7 @@ fn timeout_in_dataclass_default_factories() {
     });
     repl.feed_run(
         &format!(
-            "from dataclasses import dataclass, field\ndef tick():\n    print('.', end='')\n    return 1\n@dataclass\nclass Many:\n{body}"
+            "from dataclasses import dataclass, field\nfrom functools import partial\ntick = partial(print, '.', end='')\n@dataclass\nclass Many:\n{body}"
         ),
         vec![],
         PrintWriter::Stdout,
@@ -1374,6 +1857,38 @@ s.splitlines()
     assert_timeout_in_builtin(code, "bytes.splitlines()");
 }
 
+/// A single long line must poll even when no line break triggers a per-line check.
+#[test]
+fn timeout_in_bytes_splitlines_single_line() {
+    let code = "data = b'a' * 131_072\nprint('start')\ndata.splitlines()\nprint('done')";
+    let mut run = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let budget = Duration::from_millis(50);
+    let tracker = ResourceTracker::new(ResourceLimits::default().max_feed_duration(budget));
+    let mut printed = CpuConsumingOutput {
+        output: String::new(),
+        burn: Some(budget * 2),
+    };
+    let exc = run
+        .run(vec![], tracker, PrintWriter::Callback(&mut printed))
+        .unwrap_err();
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    // The final budget check would also raise, but only after printing "done".
+    assert_eq!(printed.output, "start\n");
+}
+
+/// Test that `bytes.translate()` on large bytes respects the time limit even on the no-op path.
+#[test]
+fn timeout_in_bytes_translate() {
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(1));
+    let (elapsed, result) = run_over_bytes("data.translate(None)", 64 * 1024 * 1024, limits);
+    let exc = result.expect_err("expected the time limit to fire");
+    assert_eq!(exc.exc_type(), ExcType::TimeoutError);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "should terminate promptly, took {elapsed:?}"
+    );
+}
+
 // === Timeout truncation in repr ===
 // These tests verify that `repr()` on large containers respects the time limit
 // and terminates promptly instead of hanging indefinitely. The repr methods
@@ -1432,23 +1947,16 @@ fn call_function_enforces_the_feed_budget() {
     assert_eq!(exc.exc_type(), ExcType::TimeoutError);
 }
 
-/// The key pass computes every key before the first comparison, and a key
-/// shorter than the dispatch interval reaches no checkpoint — so the key
-/// loop's own poll is all that bounds it. `sort`, not `sorted`, so no
-/// collection phase polls first.
+/// A native sort key doesn't dispatch bytecode. Use `sort` so no collection phase polls first.
 #[test]
 fn timeout_in_sort_key_loop() {
     let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
-    repl.feed_run(
-        "x = [0] * 4_000_000\ndef f(v):\n    return v",
-        vec![],
-        PrintWriter::Stdout,
-    )
-    .unwrap();
+    repl.feed_run("x = [0] * 4_000_000", vec![], PrintWriter::Stdout)
+        .unwrap();
     repl.tracker_mut().set_max_feed_duration(Duration::from_millis(50));
     let start = ThreadTime::now();
     let exc = repl
-        .feed_run("x.sort(key=f)", vec![], PrintWriter::Stdout)
+        .feed_run("x.sort(key=int)", vec![], PrintWriter::Stdout)
         .expect_err("the key loop must hit the time limit");
     let elapsed = start.elapsed();
     assert_eq!(exc.exc_type(), ExcType::TimeoutError);
@@ -1507,7 +2015,7 @@ fn timeout_in_deepcopy_fill_loop() {
     );
 }
 
-/// `copy.copy` reaches no dispatch checkpoint either, and a dict copy has two
+/// `copy.copy` reaches no dispatch checkpoint either, and its dict path has two
 /// Rust loops to get past: the snapshot of every pair, then the re-hashing
 /// fill. Both poll, so the copy stops a budget in whatever the dict costs per
 /// entry — the claim the tests above make, and what makes a fixed threshold
@@ -1556,6 +2064,177 @@ fn timeout_in_shallow_copy_fill_loop() {
             "budget {budget}ms: should stop promptly, took {elapsed:?}"
         );
     }
+}
+
+/// Empty copies reserve no entry/index buffers, so their preflight must charge zero bytes.
+#[test]
+fn empty_container_copies_do_not_charge_entry_storage() {
+    for code in [
+        "len({}.copy())",
+        "len(dict({}))",
+        "from collections import Counter\nlen(Counter({}))",
+        "from collections import defaultdict\nlen(defaultdict(None, {}))",
+        "from collections import Counter\nc = Counter()\nc.update({})\nlen(c)",
+        "s = set()\nlen(s.copy())",
+        "s = set()\nlen(set(s))",
+        "s = set()\nlen(frozenset(s))",
+        "import copy\ns = set()\nlen(copy.copy(s))",
+    ] {
+        // The setup runs unlimited: an import binds its module in `sys.modules`, which grows a dict.
+        let (setup, copy) = code.rsplit_once('\n').unwrap_or(("", code));
+        let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+        repl.feed_run(setup, vec![], PrintWriter::Stdout).unwrap();
+        // This binary has no allocator probe; a zero limit isolates bulk-allocation preflights.
+        *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(0));
+        let result = repl.feed_run(copy, vec![], PrintWriter::Stdout).unwrap();
+        assert_eq!(result, MontyObject::int(0), "{code}");
+    }
+}
+
+/// A direct dict copy polls while retaining entries and releases a partial copy on timeout.
+#[test]
+fn timeout_in_dict_copy_releases_partial_entries() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "from collections import Counter\nshared = []\nd = {i: shared for i in range(4_000_000)}",
+        vec![],
+        PrintWriter::Stdout,
+    )
+    .unwrap();
+    for code in ["d.copy()", "dict(d)", "Counter(d)"] {
+        repl.tracker_mut().set_max_feed_duration(Duration::from_millis(50));
+        let start = ThreadTime::now();
+        let exc = repl
+            .feed_run(code, vec![], PrintWriter::Stdout)
+            .expect_err("the copy must hit the time limit");
+        let elapsed = start.elapsed();
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{code}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{code}: should stop promptly, took {elapsed:?}"
+        );
+        // The next feed's GC scans the retained source under memory-model-checks.
+        repl.tracker_mut().set_max_feed_duration(Duration::from_secs(5));
+        assert_eq!(
+            repl.feed_run("len(d)", vec![], PrintWriter::Stdout).unwrap(),
+            MontyObject::int(4_000_000)
+        );
+    }
+}
+
+/// A refused copy must release the factory reference retained by its requested kind.
+#[test]
+#[cfg(feature = "ref-count-return")]
+fn refused_dict_copy_releases_default_factory() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "from collections import defaultdict\ndef make_factory():\n    captured = []\n    def factory():\n        return captured\n    return factory",
+        vec![],
+        PrintWriter::Disabled,
+    ).unwrap();
+    let initial_entries = repl.heap_entry_count();
+    repl.feed_run(
+        "factory = make_factory()\nsource = defaultdict(factory, {1: 2})",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+    // Without an allocator probe, zero isolates the nonempty table-copy preflight.
+    repl.tracker_mut()
+        .tighten_limits(&ResourceLimits::default().max_memory(0));
+    let error = repl
+        .feed_run("source.copy()", vec![], PrintWriter::Disabled)
+        .expect_err("the table-copy preflight must reject the copy");
+    assert_eq!(error.exc_type(), ExcType::MemoryError);
+    repl.feed_run("source = None\nfactory = None", vec![], PrintWriter::Disabled)
+        .unwrap();
+    assert_eq!(
+        repl.heap_entry_count(),
+        initial_entries,
+        "the rejected kind must not retain its factory"
+    );
+}
+
+/// Full set copies must stop mid-fill and release every retained member on failure.
+#[test]
+#[cfg(feature = "ref-count-return")]
+fn timeout_in_set_copy_releases_partial_entries() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("import copy\ntarget = set()", vec![], PrintWriter::Disabled)
+        .unwrap();
+    let initial_entries = repl.heap_entry_count();
+    // Insert the heap-backed member first so a partial copy has retained it before timing out.
+    repl.feed_run(
+        "shared = ('a heap-backed set member',)\ns = {shared}\ns.update(range(4_000_000))",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+    for code in [
+        "s.copy()",
+        "copy.copy(s)",
+        "set(s)",
+        "frozenset(s)",
+        "s | set()",
+        "s.issubset(s)",
+        "target |= s",
+        "target.update(s)",
+    ] {
+        repl.tracker_mut().set_max_feed_duration(Duration::from_millis(50));
+        let start = ThreadTime::now();
+        let exc = repl
+            .feed_run(code, vec![], PrintWriter::Disabled)
+            .expect_err("the copy must hit the time limit");
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{code}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{code}: copy did not stop promptly"
+        );
+
+        repl.tracker_mut().set_max_feed_duration(Duration::from_secs(5));
+        assert_eq!(
+            repl.feed_run("len(s)", vec![], PrintWriter::Disabled).unwrap(),
+            MontyObject::int(4_000_001),
+            "{code}"
+        );
+    }
+    // In-place operations may retain a completed prefix when the budget expires.
+    repl.feed_run("target.clear()\ns = None\nshared = None", vec![], PrintWriter::Disabled)
+        .unwrap();
+    assert_eq!(
+        repl.heap_entry_count(),
+        initial_entries,
+        "partial copies must release their members"
+    );
+}
+
+/// Pair snapshots must release retained values when the deadline expires before ordering begins.
+#[test]
+#[cfg(feature = "ref-count-return")]
+fn timeout_in_counter_snapshot_releases_pairs() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("from collections import Counter", vec![], PrintWriter::Disabled)
+        .unwrap();
+    let initial_entries = repl.heap_entry_count();
+    repl.feed_run(
+        "shared = []\nsource = Counter(dict.fromkeys(range(1_000_000), shared))",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+    repl.tracker_mut().set_max_feed_duration(Duration::from_millis(10));
+    let error = repl
+        .feed_run("source.most_common()", vec![], PrintWriter::Disabled)
+        .expect_err("snapshotting must hit the deadline");
+    assert_eq!(error.exc_type(), ExcType::TimeoutError);
+    repl.tracker_mut().set_max_feed_duration(Duration::from_secs(5));
+    repl.feed_run("source = None\nshared = None", vec![], PrintWriter::Disabled)
+        .unwrap();
+    assert_eq!(
+        repl.heap_entry_count(),
+        initial_entries,
+        "the partial snapshot must release its pairs"
+    );
 }
 
 /// Feeds shorter than the dispatch-checkpoint interval never probe GC inside
@@ -1866,6 +2545,9 @@ re.compile('(a\\g<1>?\\g<1>?\\g<1>?)')
 #[test]
 fn recursive_instance_protocols_are_bounded() {
     for (slot, body, invocation) in [
+        ("__len__", "return len(self)", "len(obj)"),
+        ("__len__", "return len(self)", "bool(obj)"),
+        ("__bool__", "return bool(self)", "bool(obj)"),
         ("__neg__", "return -self", "-obj"),
         ("__add__", "return self + args[0]", "obj + ['argument']"),
         ("__radd__", "return args[0] + self", "['argument'] + obj"),
@@ -2004,11 +2686,7 @@ next(source)
     );
 }
 
-/// Ordering deeply nested namedtuples must raise `RecursionError`, not overflow
-/// the native stack. Ordering compares detached item vecs via `cmp_item_seqs`
-/// rather than a token-bearing iterator, so it charges its own recursion level;
-/// without it, nested namedtuples aborted the process. Covers both the
-/// namedtuple-vs-namedtuple and mixed namedtuple-vs-tuple dispatch paths.
+/// Ordering deeply nested namedtuples must raise `RecursionError` in both tuple pairings.
 #[test]
 fn nested_namedtuple_ordering_is_bounded_by_the_recursion_limit() {
     for build in [
@@ -2033,13 +2711,57 @@ a < b
     }
 }
 
+/// Rich-comparison callbacks must charge re-entry before recursively invoking themselves.
+#[test]
+fn recursive_rich_comparisons_are_bounded() {
+    for (method, op) in [
+        ("__eq__", "=="),
+        ("__ne__", "!="),
+        ("__lt__", "<"),
+        ("__le__", "<="),
+        ("__gt__", ">"),
+        ("__ge__", ">="),
+    ] {
+        let code = format!(
+            "class Recursive:\n    def {method}(self, other):\n        return self {op} other\nRecursive() {op} Recursive()"
+        );
+        let mut run = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let limits = ResourceLimits::default().max_recursion_depth(10);
+        let exc = run
+            .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+            .unwrap_err();
+        assert_eq!(exc.exc_type(), ExcType::RecursionError, "operator {op}");
+        allow_duplicates! {
+            assert_snapshot!(exc.message().unwrap(), @"maximum recursion depth exceeded");
+        }
+    }
+}
+
+/// Comparison methods can recurse without pushing a Python frame.
+#[test]
+fn recursive_native_comparisons_are_bounded() {
+    let code = r"
+class Native:
+    __lt__ = min
+    __gt__ = min
+
+x = Native()
+items = [0, 1]
+for _ in range(14):
+    items = [items, x]
+min(items)
+";
+    let mut run = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let exc = run
+        .run(vec![], ResourceTracker::default(), PrintWriter::Disabled)
+        .unwrap_err();
+    assert_eq!(exc.exc_type(), ExcType::RecursionError);
+}
+
 /// Every `itertools` adaptor whose `next` can loop natively without yielding.
 ///
-/// Each pairs a discarding or draining adaptor with an infinite source, so the
-/// loop never returns to the VM. `dropwhile` appears twice because a builtin
-/// predicate and a short user-defined one fail the same way: the dispatch
-/// checkpoint is per-`run()`, so a callback under `CHECK_INTERVAL`
-/// instructions restarts the countdown instead of reaching it.
+/// Each pairs a discarding or draining adaptor with an infinite source.
+/// `dropwhile` covers both native and Python predicates.
 const ITERTOOLS_INFINITE_LOOPS: &[&str] = &[
     "next(itertools.dropwhile(bool, itertools.count(1)))",
     "def always(x):\n    return True\nnext(itertools.dropwhile(always, itertools.count(1)))",
@@ -2067,20 +2789,31 @@ fn timeout_in_itertools_adaptor_loops() {
     }
 }
 
-/// Test that `a85decode` respects the time limit when `ignorechars` is large.
-///
-/// Every byte that is no Ascii85 digit reaches `x in ignorechars`, a linear
-/// scan for `bytes`, so the decode is quadratic in the two lengths while
-/// allocating nothing — a deadline problem no allocation preflight would catch.
-/// The lengths are set so that running to completion takes far longer than the
-/// promptness bound: without a poll in the loop the builtin returns to the VM's
-/// checkpoint only after tens of seconds.
+/// Native filtering must poll even when neither its source nor its predicate dispatches bytecode.
 #[test]
-fn timeout_in_a85decode_ignorechars() {
-    assert_timeout_in_builtin(
-        "import base64\ndata = b'\\0' * 1000000\nignore = b'\\xff' * 1000000 + b'\\0'\nbase64.a85decode(data, ignorechars=ignore)",
-        "a85decode with large ignorechars",
-    );
+fn timeout_in_native_filter_loops() {
+    for source in [
+        "import itertools\nlist(filter(None, itertools.repeat(0)))",
+        "import itertools\nlist(filter(lambda x: False, itertools.count()))",
+        "items = [0]\ndef reject(x):\n    items.append(x)\n    return False\nlist(filter(reject, items))",
+        "next(filter(None, bytes(20_000_000)))",
+    ] {
+        assert_timeout_in_builtin(source, "native filter rejection loop");
+    }
+}
+
+/// Ignoring Ascii85 bytes must not scan the full ignore list for each byte.
+#[test]
+fn a85decode_ignorechars_is_linear() {
+    let code = "import base64\ndata = b'\\0' * 1000000\nignore = b'\\xff' * 1000000 + b'\\0'\nbase64.a85decode(data, ignorechars=ignore)";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_feed_duration(Duration::from_secs(2));
+    let start = ThreadTime::now();
+    let result = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Disabled)
+        .unwrap();
+    assert_eq!(result, MontyObject::bytes(vec![]));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 /// A refused unpacked call must release the kwargs it never passed on.
@@ -2128,43 +2861,126 @@ fn a_refused_concatenation_releases_its_left_clones() {
     }
 }
 
-/// A named tuple clones the right operand before it preflights its own items.
-/// Refusal at the second check must release the first operand's heap references.
 #[test]
-fn refused_namedtuple_concatenation_releases_cloned_operand() {
+fn sequence_method_diagnostics_check_allocation() {
     let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
     repl.feed_run(
-        "from collections import namedtuple\nLarge = namedtuple('Large', ['f' + str(i) for i in range(32)])\nSmall = namedtuple('Small', ['x'])\nlarge = Large(*([None] * 32))\nsmall = Small([])",
+        "cls = type('Example' + str(12345), (), {})\nobj = cls()",
         vec![],
         PrintWriter::Disabled,
     )
     .unwrap();
-    *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(128));
+
+    for (expression, message) in [
+        (
+            "list.__mul__([], obj)",
+            "'Example12345' object cannot be interpreted as an integer",
+        ),
+        (
+            "list.__imul__([], obj)",
+            "'Example12345' object cannot be interpreted as an integer",
+        ),
+        (
+            "str.__rmul__('', obj)",
+            "'Example12345' object cannot be interpreted as an integer",
+        ),
+        (
+            "list.__add__([], obj)",
+            r#"can only concatenate list (not "Example12345") to list"#,
+        ),
+        (
+            "str.__add__('', obj)",
+            r#"can only concatenate str (not "Example12345") to str"#,
+        ),
+        (
+            "str.__contains__('', obj)",
+            "'in <string>' requires string as left operand, not Example12345",
+        ),
+        (
+            "obj in ''",
+            "'in <string>' requires string as left operand, not Example12345",
+        ),
+        (
+            "str.__format__('', obj)",
+            "__format__() argument must be str, not Example12345",
+        ),
+    ] {
+        *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(32));
+        let error = repl.feed_run(expression, vec![], PrintWriter::Disabled).unwrap_err();
+        assert_eq!(error.exc_type(), ExcType::MemoryError, "{expression}");
+
+        *repl.tracker_mut() = ResourceTracker::default();
+        let error = repl.feed_run(expression, vec![], PrintWriter::Disabled).unwrap_err();
+        assert_eq!(error.exc_type(), ExcType::TypeError, "{expression}");
+        assert_eq!(error.message(), Some(message));
+    }
+}
+
+#[test]
+fn native_repr_descriptor_checks_buffer_growth() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run("items = [1, 2, 3]", vec![], PrintWriter::Disabled)
+        .unwrap();
+
+    *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(3));
     let error = repl
-        .feed_run("large + small", vec![], PrintWriter::Disabled)
+        .feed_run("items.__repr__()", vec![], PrintWriter::Disabled)
         .unwrap_err();
     assert_eq!(error.exc_type(), ExcType::MemoryError);
+
     *repl.tracker_mut() = ResourceTracker::default();
     assert_eq!(
-        repl.feed_run("large[0] is None and small[0] == []", vec![], PrintWriter::Disabled)
+        repl.feed_run("items.__repr__()", vec![], PrintWriter::Disabled)
             .unwrap(),
-        MontyObject::bool(true)
+        MontyObject::string("[1, 2, 3]"),
     );
 }
 
-/// A refused second comparison snapshot releases the first one's heap references.
 #[test]
-fn refused_namedtuple_comparison_releases_cloned_operand() {
+fn literal_eval_budgets_the_decoded_length_of_adjacent_literals() {
+    let padding = " ".repeat(64_000);
+    for prefix in ["", "b"] {
+        let code =
+            format!("from ast import literal_eval\nliteral_eval(\"{prefix}'a'{padding}{prefix}'b'\") == {prefix}'ab'");
+        let mut run = MontyRun::new(code, "test.py", vec![], CompileOptions::default()).unwrap();
+        let limits = ResourceLimits::default().max_memory(32_000);
+        let result = run
+            .run(vec![], ResourceTracker::new(limits), PrintWriter::Disabled)
+            .unwrap();
+        assert_eq!(result, MontyObject::bool(true));
+    }
+}
+
+/// `typing.assert_never` quotes at most 100 characters of the value's `repr`, and never builds the rest.
+///
+/// The list costs about 48 KB but its full `repr` is over 3 MB, so with a 300 KB limit the
+/// error must stay an `AssertionError` with a short message, not a `MemoryError`.
+#[test]
+fn assert_never_caps_the_repr_it_builds() {
+    let code = "from typing import assert_never\ns = 'x' * 1000\nassert_never([s] * 3000)";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let limits = ResourceLimits::default().max_memory(300_000);
+    let exc = ex
+        .run(vec![], ResourceTracker::new(limits), PrintWriter::Stdout)
+        .expect_err("assert_never always raises");
+    assert_eq!(exc.exc_type(), ExcType::AssertionError);
+    let expected = format!("Expected code to be unreachable, but got: ['{}...", "x".repeat(98));
+    assert_eq!(exc.message(), Some(expected.as_str()));
+}
+
+#[test]
+fn namedtuple_concatenation_checks_combined_allocation() {
     let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
     repl.feed_run(
-        "from collections import namedtuple\nLarge = namedtuple('Large', ['f' + str(i) for i in range(32)])\nSmall = namedtuple('Small', ['x'])\nlarge = Large(*([None] * 32))\nsmall = Small([])\nlarge_tuple = tuple(large)\nsmall_tuple = ([],)",
+        "from collections import namedtuple\nRecord = namedtuple('Record', ['f' + str(i) for i in range(32)])\nrecord = Record(*([None] * 31 + [[]]))\nplain = (None,) * 32",
         vec![],
         PrintWriter::Disabled,
     )
     .unwrap();
 
-    for expression in ["small < large", "small < large_tuple", "small_tuple < large"] {
-        *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(128));
+    // Either operand fits in 768 bytes, and the 64-item result requires 1,024.
+    for expression in ["record + plain", "plain + record", "record + record"] {
+        *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(768));
         let error = repl.feed_run(expression, vec![], PrintWriter::Disabled).unwrap_err();
         assert_eq!(error.exc_type(), ExcType::MemoryError, "{expression}");
     }
@@ -2172,13 +2988,31 @@ fn refused_namedtuple_comparison_releases_cloned_operand() {
     *repl.tracker_mut() = ResourceTracker::default();
     assert_eq!(
         repl.feed_run(
-            "small[0] == [] and small_tuple[0] == [] and large[0] is None and large_tuple[0] is None",
+            "len(record + plain) == 64 and (plain + record)[-1] is record[-1]",
             vec![],
             PrintWriter::Disabled,
         )
         .unwrap(),
         MontyObject::bool(true)
     );
+}
+
+/// Ordering a named tuple needs only the current pair, even for a large operand.
+#[test]
+fn namedtuple_ordering_does_not_allocate_operand_copies() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "from collections import namedtuple\nLarge = namedtuple('Large', ['f' + str(i) for i in range(32)])\nSmall = namedtuple('Small', ['x'])\nlarge = Large([], *([None] * 31))\nsmall = Small([])\nlarge_tuple = tuple(large)\nsmall_tuple = ([],)",
+        vec![],
+        PrintWriter::Disabled,
+    )
+    .unwrap();
+
+    *repl.tracker_mut() = ResourceTracker::new(ResourceLimits::default().max_memory(128));
+    for expression in ["small < large", "small < large_tuple", "small_tuple < large"] {
+        let result = repl.feed_run(expression, vec![], PrintWriter::Disabled).unwrap();
+        assert_eq!(result, MontyObject::bool(true), "{expression}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,6 +3227,17 @@ caught
     );
 }
 
+/// An `n` too large to address raises `MemoryError` instead of aborting on the reservation.
+#[test]
+fn statistics_quantiles_unaddressable_n_is_a_memory_error() {
+    let code = "import statistics\nstatistics.quantiles([1, 2], n=2**62)\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let exc = ex
+        .run_no_limits(vec![])
+        .expect_err("an unaddressable result must be refused");
+    assert_eq!(exc.exc_type(), ExcType::MemoryError);
+}
+
 /// `call_function` is its own unit of work: it opens a fresh feed, so a
 /// session that has already spent one still gets the full per-feed budget.
 ///
@@ -2413,4 +3258,137 @@ fn call_function_starts_a_fresh_feed_budget() {
         .call_function("work", vec![], PrintWriter::Stdout)
         .expect("the call gets its own budget");
     assert_eq!(value, MontyObject::int(49_995_000));
+}
+
+/// Draining a large iterable into `bytes` checks allocation sizes and halts with MemoryError.
+#[test]
+fn bytes_iterable_respects_max_memory() {
+    let mut ex = MontyRun::new(
+        "import itertools\nbytes(itertools.repeat(0, 200_000))".to_owned(),
+        "test.py",
+        vec![],
+        CompileOptions::default(),
+    )
+    .unwrap();
+    let tracker = ResourceTracker::new(ResourceLimits::default().max_memory(10_000));
+    let err = ex.run(vec![], tracker, PrintWriter::Stdout).unwrap_err();
+    assert_eq!(err.exc_type(), ExcType::MemoryError);
+}
+
+/// Amplifying tabs with a large `tabsize` checks buffer growth and halts with MemoryError.
+#[test]
+fn bytes_expandtabs_respects_max_memory() {
+    let mut ex = MontyRun::new(
+        "b'\\t'.expandtabs(64 * 1024 * 1024)".to_owned(),
+        "test.py",
+        vec![],
+        CompileOptions::default(),
+    )
+    .unwrap();
+    let tracker = ResourceTracker::new(ResourceLimits::default().max_memory(10_000));
+    let err = ex.run(vec![], tracker, PrintWriter::Stdout).unwrap_err();
+    assert_eq!(err.exc_type(), ExcType::MemoryError);
+}
+
+/// Padding must report an allocation failure even when no memory limit is configured.
+#[test]
+fn bytes_padding_unaddressable_width_is_a_memory_error() {
+    for source in ["b'x'", "bytearray(b'x')"] {
+        for method in ["center", "ljust", "rjust", "zfill"] {
+            let code = format!("{source}.{method}(2**62)");
+            let mut ex = MontyRun::new(code.clone(), "test.py", vec![], CompileOptions::default()).unwrap();
+            let exc = ex.run_no_limits(vec![]).unwrap_err();
+            assert_eq!(exc.exc_type(), ExcType::MemoryError, "{code}");
+        }
+    }
+}
+
+/// An oversized `to_bytes` length raises `MemoryError` instead of aborting on allocation.
+#[test]
+fn to_bytes_unaddressable_length_is_a_memory_error() {
+    let code = "(0).to_bytes(2**62)\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let exc = ex
+        .run_no_limits(vec![])
+        .expect_err("an unaddressable result must be refused");
+    assert_eq!(exc.exc_type(), ExcType::MemoryError);
+}
+
+/// Converting large bytes via `int.from_bytes` preflights scratch and digit storage and halts with MemoryError.
+#[test]
+fn from_bytes_respects_max_memory() {
+    let code = "int.from_bytes(b'\\x01' * 200_000, 'big')";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let tracker = ResourceTracker::new(ResourceLimits::default().max_memory(300_000));
+    let err = ex.run(vec![], tracker, PrintWriter::Stdout).unwrap_err();
+    assert_eq!(err.exc_type(), ExcType::MemoryError);
+}
+
+/// Converting large int via `int.to_bytes` respects max_memory without unbudgeted scratch allocations.
+#[test]
+fn to_bytes_respects_max_memory() {
+    let code = "(1 << 2_000_000).to_bytes(300_000, 'big')\n";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let tracker = ResourceTracker::new(ResourceLimits::default().max_memory(200_000));
+    let err = ex.run(vec![], tracker, PrintWriter::Stdout).unwrap_err();
+    assert_eq!(err.exc_type(), ExcType::MemoryError);
+}
+
+/// Large `int.to_bytes` and `bool.from_bytes` passes poll execution time budgets in chunks.
+#[test]
+fn timeout_in_to_bytes_and_bool_from_bytes() {
+    let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+    repl.feed_run(
+        "big_neg = -(1 << 64)\nzero_buf = b'\\x00' * 200_000",
+        vec![],
+        PrintWriter::Stdout,
+    )
+    .expect("setup should succeed");
+
+    for expr in [
+        "big_neg.to_bytes(200_000, 'big', signed=True)",
+        "(-1).to_bytes(200_000, 'big', signed=True)",
+        "bool.from_bytes(zero_buf)",
+    ] {
+        repl.tracker_mut().set_max_feed_duration(Duration::from_nanos(1));
+        let exc = repl
+            .feed_run(expr, vec![], PrintWriter::Stdout)
+            .expect_err("byte conversion loop must poll the time limit");
+        assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{expr}");
+    }
+}
+
+#[test]
+fn timeout_in_bytearray_native_scans() {
+    for (setup, operation) in [
+        ("a = b' ' * (4 * 1024 * 1024)", "bytearray.fromhex(a)"),
+        ("a = bytearray(b'x' * (16 * 1024 * 1024))", "a.expandtabs()"),
+        ("a = bytearray(b'\\t')", "a.expandtabs(64 * 1024 * 1024)"),
+        ("a = bytearray(b'x' * (16 * 1024 * 1024))", "a.translate(None)"),
+        ("a = bytearray(b'x' * (16 * 1024 * 1024))", "a.translate(None, a)"),
+        ("a = bytearray(b'x' * (4 * 1024 * 1024))", "a.maketrans(a, a)"),
+    ] {
+        let mut repl = MontyRepl::new("test.py", ResourceTracker::default(), CompileOptions::default());
+        repl.feed_run(setup, vec![], PrintWriter::Stdout).unwrap();
+        // Windows thread CPU time can round a full translate(None) scan down to zero.
+        // Measure the same wall clock as the feed deadline, taking the fastest run to limit scheduling noise.
+        let full_scan = fastest_of_attempts(|| {
+            let start = Instant::now();
+            repl.feed_run(operation, vec![], PrintWriter::Stdout).unwrap();
+            start.elapsed()
+        });
+        let elapsed = fastest_of_attempts(|| {
+            repl.tracker_mut().set_max_feed_duration(full_scan / 10);
+            let start = Instant::now();
+            let exc = repl
+                .feed_run(operation, vec![], PrintWriter::Stdout)
+                .expect_err("the native byte loop must observe the time limit");
+            assert_eq!(exc.exc_type(), ExcType::TimeoutError, "{operation}");
+            start.elapsed()
+        });
+        assert!(
+            elapsed < full_scan / 2,
+            "{operation} must stop during native work: full {full_scan:?}, timed {elapsed:?}"
+        );
+    }
 }

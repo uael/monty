@@ -18,17 +18,15 @@ use num_bigint::Sign;
 use num_traits::ToPrimitive;
 
 use crate::{
-    args::{ArgValues, FromArgs, KwargsValues, LaxBool, StrArg, long_int},
-    builtins::Builtins,
+    args::{ArgValues, FromArgs, KwargsValues, StrArg},
     bytecode::VM,
     defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunError, RunResult, SimpleException},
-    heap::{ContainsHeap, DropWithContext, HeapData, HeapId},
+    heap::{ContainsHeap, DropWithContext},
     intern::StaticStrings,
     modules::ModuleFunctions,
     types::{
-        BuiltinType, Module, Set, allocate_string,
-        bytes::allocate_bytes,
+        Bytes, Module, PyTrait, Set, Type,
         hashlib::{Blake2Params, Blake2b, Blake2s, DigestBytes, HashAlgorithm, HashObject, hash_input},
     },
     value::Value,
@@ -39,25 +37,26 @@ use crate::{
 /// `blake2b` and `blake2s` are types rather than functions, as in CPython, so
 /// they are not here. Serialized into dumps by variant name, so renaming one
 /// needs `#[serde(alias)]`.
+#[monty_macros::explicit_discriminants(checksum = 0x05ef_ded8_6896_9495)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum HashlibFunctions {
-    Md5,
-    Sha1,
-    Sha224,
-    Sha256,
-    Sha384,
-    Sha512,
-    Sha3_224,
-    Sha3_256,
-    Sha3_384,
-    Sha3_512,
+    Md5 = 0,
+    Sha1 = 1,
+    Sha224 = 2,
+    Sha256 = 3,
+    Sha384 = 4,
+    Sha512 = 5,
+    Sha3_224 = 6,
+    Sha3_256 = 7,
+    Sha3_384 = 8,
+    Sha3_512 = 9,
     #[strum(serialize = "shake_128")]
-    Shake128,
+    Shake128 = 10,
     #[strum(serialize = "shake_256")]
-    Shake256,
-    New,
-    Pbkdf2Hmac,
+    Shake256 = 11,
+    New = 12,
+    Pbkdf2Hmac = 13,
 }
 
 /// Static mapping of attribute names to functions for module creation.
@@ -78,41 +77,33 @@ const HASHLIB_FUNCTIONS: &[(StaticStrings, HashlibFunctions)] = &[
     (StaticStrings::Pbkdf2Hmac, HashlibFunctions::Pbkdf2Hmac),
 ];
 
-/// Creates the `hashlib` module on the heap.
-pub fn create_module(vm: &mut VM<'_>) -> HeapId {
+/// Creates the `hashlib` module.
+pub fn create_module(vm: &mut VM<'_>) -> Module {
     let mut module = Module::new(StaticStrings::Hashlib, vm.interns);
     for (name, func) in HASHLIB_FUNCTIONS {
         module.set_attr(*name, Value::ModuleFunction(ModuleFunctions::Hashlib(*func)), vm);
     }
-    module.set_attr(
-        StaticStrings::Blake2b,
-        Value::Builtin(Builtins::Type(BuiltinType::Blake2b)),
-        vm,
-    );
-    module.set_attr(
-        StaticStrings::Blake2s,
-        Value::Builtin(Builtins::Type(BuiltinType::Blake2s)),
-        vm,
-    );
+    module.set_attr(StaticStrings::Blake2b, Value::from(Type::Blake2b), vm);
+    module.set_attr(StaticStrings::Blake2s, Value::from(Type::Blake2s), vm);
     // Two sets, as in CPython, where mutating one leaves the other alone.
     for name in [StaticStrings::AlgorithmsGuaranteed, StaticStrings::AlgorithmsAvailable] {
         module.set_attr(name, algorithm_names(vm), vm);
     }
-    vm.heap.allocate(HeapData::Module(Box::new(module)))
+    module
 }
 
 /// A fresh `set` of every algorithm name.
 fn algorithm_names(vm: &mut VM<'_>) -> Value {
     let mut names = Set::with_capacity(HashAlgorithm::ALL.len());
     for algorithm in HashAlgorithm::ALL {
-        let name = allocate_string(algorithm.name(), vm.heap);
+        let name = Value::from_str(algorithm.name(), vm.heap);
         // Adding a str to a set of strs hashes and compares without Python
         // code, so the only failure is a memory limit already past its hard ceiling.
         names
             .add(name, vm)
             .expect("adding an interned name to a fresh set cannot raise");
     }
-    Value::Ref(vm.heap.allocate(HeapData::Set(names)))
+    Value::allocate(names, vm.heap)
 }
 
 /// Dispatches a call to a `hashlib` module function.
@@ -209,8 +200,7 @@ fn construct(algorithm: HashAlgorithm, args: ConstructorArgs, vm: &mut VM<'_>) -
     defer_drop!(args, vm);
     let mut hash = HashObject::new(algorithm);
     if let Some(input) = initial_data(args.data.as_ref(), args.string.as_ref())? {
-        let input = input.py_value(vm);
-        hash.update(hash_input(&input, vm)?, &vm.heap.tracker)?;
+        hash.update(hash_input(input, vm)?, vm.heap.tracker())?;
     }
     Ok(hash.allocate(vm.heap))
 }
@@ -281,20 +271,21 @@ fn call_new(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     defer_drop!(usedforsecurity, vm);
     defer_drop!(string, vm);
     // The data is checked before the name is resolved, as `_hashlib.new` does.
-    let input = initial_data(data.as_ref(), string.as_ref())?.map(|input| input.py_value(vm));
-    let input_bytes = input.as_ref().map(|input| hash_input(input, vm)).transpose()?;
+    let input_bytes = initial_data(data.as_ref(), string.as_ref())?
+        .map(|input| hash_input(input, vm))
+        .transpose()?;
     let name = name.as_str(vm);
     let algorithm = HashAlgorithm::from_name(name).ok_or_else(|| unsupported_hash_type(name))?;
     let mut hash = HashObject::new(algorithm);
     if let Some(input) = input_bytes {
-        hash.update(input, &vm.heap.tracker)?;
+        hash.update(input, vm.heap.tracker())?;
     }
     Ok(hash.allocate(vm.heap))
 }
 
-/// `ValueError: unsupported hash type <name>`, from `hashlib.new()`.
+/// `ValueError: unsupported hash algorithm <name>`, from `hashlib.new()`.
 fn unsupported_hash_type(name: &str) -> RunError {
-    ExcType::value_error(format!("unsupported hash type {name}"))
+    ExcType::value_error(format!("unsupported hash algorithm {name}"))
 }
 
 // ============================================================================
@@ -319,11 +310,11 @@ impl Blake2Kind {
         }
     }
 
-    /// The capitalized name the `digest_size` message uses.
+    /// The lowercase algorithm name used in `digest_size` errors.
     fn display_name(self) -> &'static str {
         match self {
-            Self::Blake2b => "Blake2b",
-            Self::Blake2s => "Blake2s",
+            Self::Blake2b => "blake2b",
+            Self::Blake2s => "blake2s",
         }
     }
 
@@ -364,13 +355,14 @@ struct Blake2RawArgs {
     node_offset: Option<Value>,
     node_depth: Option<Value>,
     inner_size: Option<Value>,
-    last_node: bool,
+    last_node: Value,
     usedforsecurity: Value,
     string: Option<Value>,
 }
 
 impl<C: ContainsHeap> DropWithContext<C> for Blake2RawArgs {
     fn drop_with(self, ctx: &mut C) {
+        self.last_node.drop_with(ctx);
         self.usedforsecurity.drop_with(ctx);
         for value in [
             self.data,
@@ -420,8 +412,8 @@ macro_rules! blake2_constructor_args {
             node_depth: Option<Value>,
             #[from_args(kw_only, default)]
             inner_size: Option<Value>,
-            #[from_args(kw_only, default = LaxBool::new(false))]
-            last_node: LaxBool,
+            #[from_args(kw_only, default = Value::Bool(false))]
+            last_node: Value,
             #[from_args(kw_only, default = Value::Bool(true))]
             usedforsecurity: Value,
             #[from_args(kw_only, default, static_string = "StringAttr")]
@@ -458,7 +450,7 @@ macro_rules! blake2_constructor_args {
                     node_offset,
                     node_depth,
                     inner_size,
-                    last_node: last_node.bool(),
+                    last_node,
                     usedforsecurity,
                     string,
                 }
@@ -468,6 +460,16 @@ macro_rules! blake2_constructor_args {
 }
 
 blake2_constructor_args!(Blake2bArgs => "blake2b", Blake2sArgs => "blake2s");
+
+/// The `blake2b` constructor, for the native type table.
+pub(crate) fn blake2b_init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
+    blake2_init(Blake2Kind::Blake2b, vm, args)
+}
+
+/// The `blake2s` constructor, for the native type table.
+pub(crate) fn blake2s_init(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
+    blake2_init(Blake2Kind::Blake2s, vm, args)
+}
 
 /// `blake2b(...)` / `blake2s(...)`, also reached through `hashlib.new()`.
 ///
@@ -480,25 +482,47 @@ pub(crate) fn blake2_init(kind: Blake2Kind, vm: &mut VM<'_>, args: ArgValues) ->
     };
     defer_drop!(args, vm);
     let max_digest = kind.max_digest_size();
+    // drop-lint: allow Option::map_or std::result::Result<i32, exception_private::RunError> -- TODO: triage
     let digest_size = args
         .digest_size
         .as_ref()
         .map_or(Ok(i32::from(max_digest)), |v| c_int(v, vm))?;
-    let key = args.key.as_ref().map_or(Ok(&[][..]), |v| buffer(v, vm))?;
-    let salt = args.salt.as_ref().map_or(Ok(&[][..]), |v| buffer(v, vm))?;
-    let person = args.person.as_ref().map_or(Ok(&[][..]), |v| buffer(v, vm))?;
+    // CPython holds these exports across flag conversions, which can run Python.
+    let key_export = match &args.key {
+        Some(value) => value.export_buffer(vm)?,
+        None => None,
+    };
+    defer_drop!(key_export, vm);
+    let salt_export = match &args.salt {
+        Some(value) => value.export_buffer(vm)?,
+        None => None,
+    };
+    defer_drop!(salt_export, vm);
+    let person_export = match &args.person {
+        Some(value) => value.export_buffer(vm)?,
+        None => None,
+    };
+    defer_drop!(person_export, vm);
+    // drop-lint: allow Option::map_or std::result::Result<i32, exception_private::RunError> -- TODO: triage
     let fanout = args.fanout.as_ref().map_or(Ok(1), |v| c_int(v, vm))?;
+    // drop-lint: allow Option::map_or std::result::Result<i32, exception_private::RunError> -- TODO: triage
     let depth = args.depth.as_ref().map_or(Ok(1), |v| c_int(v, vm))?;
+    // drop-lint: allow Option::map_or std::result::Result<u64, exception_private::RunError> -- TODO: triage
     let leaf_size = args
         .leaf_size
         .as_ref()
         .map_or(Ok(0), |v| c_unsigned(v, "unsigned long", vm))?;
+    // drop-lint: allow Option::map_or std::result::Result<u64, exception_private::RunError> -- TODO: triage
     let node_offset = args
         .node_offset
         .as_ref()
         .map_or(Ok(0), |v| c_unsigned(v, "unsigned long long", vm))?;
+    // drop-lint: allow Option::map_or std::result::Result<i32, exception_private::RunError> -- TODO: triage
     let node_depth = args.node_depth.as_ref().map_or(Ok(0), |v| c_int(v, vm))?;
+    // drop-lint: allow Option::map_or std::result::Result<i32, exception_private::RunError> -- TODO: triage
     let inner_size = args.inner_size.as_ref().map_or(Ok(0), |v| c_int(v, vm))?;
+    let last_node = args.last_node.py_bool_sync(vm)?;
+    args.usedforsecurity.py_bool_sync(vm)?;
     let input = initial_data(args.data.as_ref(), args.string.as_ref())?;
 
     let digest_size = u8::try_from(digest_size)
@@ -506,43 +530,53 @@ pub(crate) fn blake2_init(kind: Blake2Kind, vm: &mut VM<'_>, args: ArgValues) ->
         .filter(|size| (1..=max_digest).contains(size))
         .ok_or_else(|| {
             ExcType::value_error(format!(
-                "digest_size for {} must be between 1 and {max_digest} bytes, here it is {digest_size}",
+                "digest_size for {} must be between 1 and {max_digest} bytes, got {digest_size}",
                 kind.display_name()
             ))
         })?;
+    // Exports prevent resizing, but in-place changes made by a callback are visible.
+    let buffer = |value: &Option<Value>| match value {
+        Some(value) => value.try_as_buffer(vm),
+        None => Ok(&[][..]),
+    };
+    let key = buffer(&args.key)?;
+    let salt = buffer(&args.salt)?;
+    let person = buffer(&args.person)?;
+    if key.len() > usize::from(max_digest) {
+        return Err(ExcType::value_error(format!(
+            "maximum key length is {max_digest} bytes, got {}",
+            key.len()
+        )));
+    }
     let salt_size = kind.salt_size();
     if salt.len() > salt_size {
         return Err(ExcType::value_error(format!(
-            "maximum salt length is {salt_size} bytes"
+            "maximum salt length is {salt_size} bytes, got {}",
+            salt.len()
         )));
     }
     if person.len() > salt_size {
         return Err(ExcType::value_error(format!(
-            "maximum person length is {salt_size} bytes"
+            "maximum person length is {salt_size} bytes, got {}",
+            person.len()
         )));
     }
-    let fanout = u8::try_from(fanout).map_err(|_| ExcType::value_error("fanout must be between 0 and 255"))?;
+    let fanout = u8::try_from(fanout).map_err(|_| ExcType::value_error("'fanout' must be between 0 and 255"))?;
     let depth = u8::try_from(depth)
         .ok()
         .filter(|depth| *depth >= 1)
-        .ok_or_else(|| ExcType::value_error("depth must be between 1 and 255"))?;
-    let leaf_size = u32::try_from(leaf_size).map_err(|_| overflow_error("leaf_size is too large"))?;
-    if node_offset > kind.max_node_offset() {
-        return Err(overflow_error("node_offset is too large"));
-    }
+        .ok_or_else(|| ExcType::value_error("'depth' must be between 1 and 255"))?;
+    let leaf_size = u32::try_from(leaf_size).map_err(|_| overflow_error("'leaf_size' is too large"))?;
     let node_depth =
-        u8::try_from(node_depth).map_err(|_| ExcType::value_error("node_depth must be between 0 and 255"))?;
+        u8::try_from(node_depth).map_err(|_| ExcType::value_error("'node_depth' must be between 0 and 255"))?;
     let inner_size = u8::try_from(inner_size)
         .ok()
         .filter(|size| *size <= max_digest)
-        .ok_or_else(|| ExcType::value_error(format!("inner_size must be between 0 and is {max_digest}")))?;
-    if key.len() > usize::from(max_digest) {
-        return Err(ExcType::value_error(format!(
-            "maximum key length is {max_digest} bytes"
-        )));
+        .ok_or_else(|| ExcType::value_error(format!("'inner_size' must be between 0 and {max_digest}")))?;
+    if node_offset > kind.max_node_offset() {
+        return Err(overflow_error("'node_offset' is too large"));
     }
-    let py_input = input.map(|input| input.py_value(vm));
-    let input = py_input.as_ref().map(|input| hash_input(input, vm)).transpose()?;
+    let input = input.map(|input| hash_input(input, vm)).transpose()?;
 
     let params = Blake2Params {
         digest_size,
@@ -555,37 +589,16 @@ pub(crate) fn blake2_init(kind: Blake2Kind, vm: &mut VM<'_>, args: ArgValues) ->
         node_offset,
         node_depth,
         inner_size,
-        last_node: args.last_node,
+        last_node,
     };
     let mut hash = match kind {
         Blake2Kind::Blake2b => HashObject::blake2b(params),
         Blake2Kind::Blake2s => HashObject::blake2s(params),
     };
     if let Some(input) = input {
-        hash.update(input, &vm.heap.tracker)?;
+        hash.update(input, vm.heap.tracker())?;
     }
     Ok(hash.allocate(vm.heap))
-}
-
-/// Borrows a `bytes` argument with the `Py_buffer` converter's message, which
-/// differs from the data argument's (see [`hash_input`]).
-fn buffer<'a>(value: &'a Value, vm: &'a VM<'_>) -> RunResult<&'a [u8]> {
-    match value {
-        Value::InternBytes(id) => Ok(vm.interns.get_bytes(*id)),
-        Value::Ref(id) => match vm.heap.get(*id) {
-            HeapData::Bytes(bytes) => Ok(bytes.as_slice()),
-            _ => Err(not_bytes_like(value, vm)),
-        },
-        _ => Err(not_bytes_like(value, vm)),
-    }
-}
-
-/// `TypeError: a bytes-like object is required, not 'X'`.
-fn not_bytes_like(value: &Value, vm: &VM<'_>) -> RunError {
-    ExcType::type_error(format!(
-        "a bytes-like object is required, not '{}'",
-        value.py_type_name(vm)
-    ))
 }
 
 /// Argument Clinic's `int` converter: a C `int`, overflowing with
@@ -594,7 +607,7 @@ fn c_int(value: &Value, vm: &VM<'_>) -> RunResult<i32> {
     match value {
         Value::Bool(b) => Ok(i32::from(*b)),
         Value::Int(i) => i32::try_from(*i).map_err(|_| overflow_error("Python int too large to convert to C int")),
-        _ if long_int(value, vm).is_some() => Err(overflow_error("Python int too large to convert to C int")),
+        _ if value.as_long_int(vm).is_some() => Err(overflow_error("Python int too large to convert to C int")),
         _ => Err(ExcType::type_error_not_integer(&value.py_type_name(vm))),
     }
 }
@@ -605,7 +618,7 @@ fn c_long(value: &Value, vm: &VM<'_>) -> RunResult<i64> {
     match value {
         Value::Bool(b) => Ok(i64::from(*b)),
         Value::Int(i) => Ok(*i),
-        _ if long_int(value, vm).is_some() => Err(ExcType::overflow_c_long()),
+        _ if value.as_long_int(vm).is_some() => Err(ExcType::overflow_c_long()),
         _ => Err(ExcType::type_error_not_integer(&value.py_type_name(vm))),
     }
 }
@@ -616,7 +629,7 @@ fn c_unsigned(value: &Value, c_type: &str, vm: &VM<'_>) -> RunResult<u64> {
     match value {
         Value::Bool(b) => Ok(u64::from(*b)),
         Value::Int(i) => u64::try_from(*i).map_err(|_| ExcType::value_error_negative_int()),
-        _ => match long_int(value, vm) {
+        _ => match value.as_long_int(vm) {
             Some(big) if big.sign() == Sign::Minus => Err(ExcType::value_error_negative_int()),
             Some(big) => big
                 .to_u64()
@@ -665,8 +678,8 @@ fn call_pbkdf2_hmac(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     defer_drop!(salt, vm);
     defer_drop!(iterations, vm);
     defer_drop!(dklen, vm);
-    let password = buffer(password, vm)?;
-    let salt = buffer(salt, vm)?;
+    let password = password.try_as_buffer(vm)?;
+    let salt = salt.try_as_buffer(vm)?;
     let iterations = c_long(iterations, vm)?;
     let name = hash_name.as_str(vm);
     let algorithm = HashAlgorithm::from_name(name).ok_or_else(|| unsupported_hash_type(name))?;
@@ -690,9 +703,9 @@ fn call_pbkdf2_hmac(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     if algorithm.is_xof() {
         return Err(ExcType::value_error("[Provider routines] xof digests not allowed"));
     }
-    vm.heap.tracker.check_allocation(dklen)?;
-    let key = pbkdf2(algorithm, password, salt, iterations, dklen, &vm.heap.tracker)?;
-    Ok(allocate_bytes(key, vm.heap))
+    vm.heap.tracker().check_allocation(dklen)?;
+    let key = pbkdf2(algorithm, password, salt, iterations, dklen, vm.heap.tracker())?;
+    Ok(Bytes::allocate(key, vm.heap))
 }
 
 /// PBKDF2 with HMAC-`algorithm` as the pseudorandom function.

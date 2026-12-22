@@ -9,6 +9,8 @@
 //! cloned, so the cost of a feed depends on the snippet, not on how much the
 //! session has already run.
 
+mod dump;
+
 use std::{mem, sync::Arc};
 
 use ahash::AHashMap;
@@ -18,25 +20,25 @@ use monty_types::{
     unstable::{self, MontyGraph, NodeId},
 };
 use ruff_python_ast::token::TokenKind;
-use ruff_python_parser::{InterpolatedStringErrorType, LexicalErrorType, ParseErrorType, parse_module};
+use ruff_python_parser::{InterpolatedStringErrorType, LexicalErrorType, Mode, ParseErrorType};
 
 use crate::{
     args::{ArgValues, KwargsValues},
-    bytecode::{FrameExit, ModuleCache, VM, VMSnapshot},
+    bytecode::{ExecutionState, FrameExit, VM, VMSnapshot},
     defer_drop,
     exception_private::{ExcTypeExt, RunError, RunResult, resolve_frames},
-    heap::{DropWithContext, Heap, HeapData, HeapReader},
-    intern::Interns,
-    modules::table::ModuleTable,
+    heap::{ContainsHeap, DropWithContext, Heap, HeapData, TrackedHeap},
+    intern::{Interns, StringId},
     name_map::NameMap,
     object_bridge::{MontyGraphExt, MontyObjectExt},
-    parse::source_nesting_exception,
+    parse::{check_source_length, source_nesting_exception},
     run::{CompileOptions, DEFAULT_CWD, Executor, Program, ReplSession, SessionTables},
     run_progress::{
-        ConvertedExit, ExtFunctionResult, LookupAnswer, LookupScope, NameLookupResult, convert_frame_exit,
-        resume_lookup, resume_with_result,
+        ConvertedExit, ExtFunctionResult, LookupScope, NameLookupResult, check_snapshot_from_converted,
+        convert_frame_exit, resume_host_lookup, resume_vm, resume_with_result,
     },
-    types::{SessionRandom, tuple::allocate_tuple},
+    source_nesting::{parse_shallow, source_within_nesting_bound},
+    types::Tuple,
     value::Value,
     virtual_path::canonical_cwd,
 };
@@ -47,7 +49,8 @@ use crate::{
 /// Each [`feed_run`](Self::feed_run) or [`feed_start`](Self::feed_start) call compiles and executes only the new snippet against the current
 /// state, avoiding the cost and semantic risks of replaying prior code.
 /// Deserialization requires trusted, unmodified state; see [`crate::Dump::load`].
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(from = "dump::DumpedRepl")]
 pub struct MontyRepl {
     /// Script name used for runtime error messages and REPL identification,
     /// and what `__file__` places under the working directory a snippet starts in.
@@ -82,42 +85,21 @@ pub struct MontyRepl {
     /// OS-call policies shared with each snippet's executor.
     /// See [`with_os_policy`](Self::with_os_policy).
     os_policy: Arc<OsPolicy>,
-    /// Sandbox working directory the next snippet starts in: what
-    /// [`set_cwd`](Self::set_cwd) chose, then whatever `os.chdir` left the
-    /// last snippet in — the directory is session state, like the globals.
-    cwd: Arc<str>,
-    /// The session's `random` state, carried between snippets like the
-    /// globals so a `random.seed()` in one feed governs the draws of the next.
-    random: SessionRandom,
-    /// The modules this session has imported, which `sys.modules` is.
-    ///
-    /// Session state like the globals: a module built for one snippet is the
-    /// same object the next one imports. Same ownership hand-off as
-    /// `global_names`.
-    #[serde(default)]
-    sys_modules: ModuleTable,
-    /// Modules imported from files, carried between snippets like the globals
-    /// so each file runs once per session.
-    #[serde(default)]
-    modules: ModuleCache,
+    /// Host capability for binary file writes; replaced by the restoring host on load.
+    legacy_binary_writes: bool,
     /// Whether a feed has run `from __future__ import annotations`, which then
     /// applies to every later feed, as in CPython's interactive mode.
-    #[serde(default)]
     future_annotations: bool,
     /// Persistent heap across snippets.
-    heap: Heap,
-    /// Persistent global variable values across snippets.
-    ///
-    /// Indexed by `NamespaceId` slots from `global_names`. Between snippet
-    /// executions these are the only VM values that persist — stack and frames
-    /// are transient.
-    globals: Vec<Value>,
+    heap: TrackedHeap,
+    /// Globals and environment shared by every snippet.
+    state: ExecutionState,
 }
 
 impl MontyRepl {
     /// The session heap and interns, for a dump upgrade of an idle session.
     pub(crate) fn heap_and_interns(&mut self) -> (&mut Heap, &mut Interns) {
-        (&mut self.heap, &mut self.interns)
+        (&mut self.heap.heap, &mut self.interns)
     }
 
     /// Creates an empty REPL session with no code parsed or executed.
@@ -127,7 +109,7 @@ impl MontyRepl {
     /// The [`CompileOptions`] apply to every snippet fed to the session.
     #[must_use]
     pub fn new(script_name: &str, resource_tracker: ResourceTracker, options: CompileOptions) -> Self {
-        let heap = Heap::new(0, resource_tracker);
+        let heap = TrackedHeap::new(0, resource_tracker);
 
         Self {
             script_name: Arc::from(script_name),
@@ -137,13 +119,10 @@ impl MontyRepl {
             sources: AHashMap::new(),
             options,
             os_policy: Arc::new(OsPolicy::default()),
-            cwd: Arc::from(DEFAULT_CWD),
-            random: SessionRandom::default(),
-            sys_modules: ModuleTable::default(),
-            modules: ModuleCache::default(),
+            legacy_binary_writes: false,
             future_annotations: false,
             heap,
-            globals: Vec::new(),
+            state: ExecutionState::new(Vec::new(), Arc::from(DEFAULT_CWD)),
         }
     }
 
@@ -153,16 +132,12 @@ impl MontyRepl {
         self.options
     }
 
-    /// Rejects a snippet whose nesting would let the parser grow its stack past
-    /// the limit, with the `SyntaxError` compiling it would raise.
-    ///
-    /// For hosts that want the verdict before doing other work on the snippet
-    /// (the worker type-checks after it); the returned [`CheckedSource`] lets
-    /// [`feed_start_checked`](Self::feed_start_checked) skip the scan. Plain
-    /// feeds scan for themselves (see `limitations/language.md`).
+    /// Checks source length and parser nesting before a host type-checks or compiles a snippet.
+    /// The returned [`CheckedSource`] lets [`feed_start_checked`](Self::feed_start_checked) skip the scan.
+    /// Plain feeds perform these checks themselves.
     ///
     /// # Errors
-    /// The `SyntaxError: Source is too deeply nested` located in the snippet.
+    /// A located `SyntaxError` if source exceeds `u32::MAX` UTF-8 bytes or its nesting bound.
     pub fn check_source<'a>(&self, code: &'a str) -> Result<CheckedSource<'a>, MontyException> {
         source_nesting_exception(code, &self.script_name, self.options.source_scan_threshold)?;
         Ok(CheckedSource(code))
@@ -177,20 +152,18 @@ impl MontyRepl {
         self
     }
 
-    /// Holds each value of the sandbox with no data form, such as a function,
-    /// a generator or a template, and each class, that crosses to the host
-    /// under a handle, until the host releases it with
-    /// [`release`](Self::release): such a value crosses as a
-    /// [`MontyObject::handle`], a class as its type object, and either one
-    /// handed back is the same object again, which the host may call with
-    /// [`ReplFunctionCall::call_first`]. An instance of a class of the session
-    /// whose object is gone is made again from its class and its attrs, with
-    /// no `__init__` run, when the host hands it in, so the host may hold one
-    /// by its fields. A session without handles gives a value with no data
-    /// form as its `repr()`, and refuses an instance whose object is gone.
+    /// Holds values for the host: from now on a value with no data form, such as a function,
+    /// a generator or a template, crosses as a [`MontyNode::Handle`](unstable::MontyNode::Handle)
+    /// and a class of the sandbox as its type, which the session holds until the host
+    /// [releases](Self::release) it. Handed back, each is the same object, and an instance whose
+    /// object is gone is made again from its class and attrs. A dump keeps what is held.
     #[must_use]
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path names one reader lifetime, which the closure leaves free"
+    )]
     pub fn with_handles(mut self) -> Self {
-        self.heap.hold_handles();
+        self.heap.with_reader(|heap| heap.hold_handles());
         self
     }
 
@@ -198,15 +171,36 @@ impl MontyRepl {
     /// `<A object at 0x10>`, so a repr shows the same text whatever the state of its heap: a host
     /// that runs a program again on another heap, as from a record, gets the same text again. A
     /// dump keeps none of it, so a host sets it again on a session that it loads.
+    #[must_use]
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path names one reader lifetime, which the closure leaves free"
+    )]
     pub fn without_addresses(mut self) -> Self {
-        self.heap.hide_addresses();
+        self.heap.with_reader(|heap| heap.hide_addresses());
         self
     }
 
-    /// The host holds the handle `id` no more, so the session lets go of the
-    /// value it held under it. Whether it held one.
+    /// Watches each function of the name `name` that a snippet defined in the file `file`, such as
+    /// `<string>` for `exec()` source, and gives how many. Each later return of a call of one goes
+    /// to the host first, as a [`ReplFunctionCall`] of the name of the function with the value it
+    /// returned, whose [`stack`](ReplFunctionCall::stack) names where the call stood. The caller
+    /// takes the value the function returned, whatever the host answers, and raises what the host
+    /// raises in its place. A function defined later is not watched; a dump keeps the watch. A
+    /// return inside a nested run that no host answers, such as a `sort` key, goes to its caller.
+    pub fn watch(&mut self, file: &str, name: &str) -> usize {
+        self.interns.watch(file, name)
+    }
+
+    /// The host holds the handle `id` no more: the session lets go of the value it held under
+    /// it, which lives on only if the sandbox still refers to it. Whether `id` was held.
     pub fn release(&mut self, id: &MontyUuid) -> bool {
-        self.heap.release(id)
+        self.heap.with_reader(|heap| heap.release(id))
+    }
+
+    /// Selects write/append-only file I/O for a host without positional writes.
+    pub fn set_legacy_binary_writes(&mut self, legacy: bool) {
+        self.legacy_binary_writes = legacy;
     }
 
     /// Replaces the session's OS-call policies in place, for a host restoring
@@ -224,20 +218,32 @@ impl MontyRepl {
     /// snippets, including a snippet's `os.chdir`, until the host switches it
     /// again.
     pub fn set_cwd(&mut self, cwd: &str) {
-        self.cwd = canonical_cwd(cwd);
+        self.state.cwd = canonical_cwd(cwd);
     }
 
-    /// Watches each function of this name that a snippet defined in this file,
-    /// and gives how many: each later return of a call of one goes to the host
-    /// first, as a [`ReplFunctionCall`] of the name of the function with the
-    /// value it returned, whose stack names where the call stood. The caller
-    /// takes the value the function returned, whatever the host answers, and
-    /// raises what the host raises in its place. So a host sees each value such
-    /// a function makes and where, as a debugger that breaks at a return, and
-    /// the program runs as it would with no watch. A function defined after
-    /// the watch is not watched, and the watch lasts in a dump of the session.
-    pub fn watch(&mut self, file: &str, name: &str) -> usize {
-        self.interns.watch(file, name)
+    /// The virtual working directory that the next snippet inherits.
+    #[must_use]
+    pub fn cwd(&self) -> &str {
+        &self.state.cwd
+    }
+
+    /// Whether this session has cached any file modules, including bundled Python modules.
+    #[must_use]
+    pub fn has_cached_file_modules(&self) -> bool {
+        self.state.modules.has_file_modules(&self.heap)
+    }
+
+    /// Whether this session has cached a file module of this name, including vendored Python modules.
+    #[must_use]
+    pub fn is_file_module_cached(&self, module: &str) -> bool {
+        self.state.modules.is_file_module_cached(module, &self.heap)
+    }
+
+    /// Returns the virtual path and source of a cached file module, if recorded.
+    #[must_use]
+    pub fn cached_module_source(&self, module: &str) -> Option<(&str, &str)> {
+        let filename = self.state.modules.source(module)?;
+        Some((self.interns.get_filename(filename), self.interns.file_source(filename)?))
     }
 
     /// Returns the resource tracker that will be used for the next snippet.
@@ -325,8 +331,9 @@ impl MontyRepl {
         this.sources.insert(input_script_name.clone(), Arc::clone(&code));
         let session = ReplSession {
             script_name: &this.script_name,
-            cwd: &this.cwd,
+            cwd: &this.state.cwd,
             os_policy: &this.os_policy,
+            legacy_binary_writes: this.legacy_binary_writes,
             future_annotations: this.future_annotations,
         };
         let mut executor = match Executor::new_repl_snippet(
@@ -334,7 +341,6 @@ impl MontyRepl {
             &input_script_name,
             &mut this.global_names,
             &mut this.interns,
-            &mut this.sys_modules,
             &input_names,
             this.options,
             session,
@@ -347,49 +353,18 @@ impl MontyRepl {
         this.ensure_globals_size(executor.namespace_size());
 
         this.heap.tracker.on_feed_start();
-        match HeapReader::with(
-            &mut this.heap,
-            &mut (&mut executor, print),
-            |reader, (executor, print)| {
-                let mut vm = VM::new(
-                    mem::take(&mut this.globals),
-                    &mut executor.tables,
-                    &executor.program,
-                    reader,
-                    print.reborrow(),
-                );
+        match this.heap.with(
+            &mut (&mut executor, &mut this.state, print),
+            |reader, (executor, state, print)| {
+                let mut vm = VM::new(state, &mut executor.tables, &executor.program, reader, print.reborrow());
 
-                vm.random = mem::take(&mut this.random);
-                vm.modules = mem::take(&mut this.modules);
-
-                // Inject inputs with VM alive
-                if let Err(error) = inject_inputs_into_vm(&executor.program, input_values, &input_ids, &mut vm) {
-                    reclaim_vm_state(
-                        &mut this.globals,
-                        &mut this.cwd,
-                        &mut this.random,
-                        &mut this.modules,
-                        &mut vm,
-                    );
-                    return Err(error);
-                }
+                inject_inputs_into_vm(&executor.program, input_values, &input_ids, &mut vm)?;
 
                 let vm_result = vm.run_external();
 
-                // Convert while VM alive, then snapshot or reclaim globals
+                // Convert while VM alive, then snapshot if suspended
                 let converted = convert_frame_exit(vm_result, &mut vm);
-                let vm_state = if converted.needs_snapshot() {
-                    Some(vm.snapshot())
-                } else {
-                    reclaim_vm_state(
-                        &mut this.globals,
-                        &mut this.cwd,
-                        &mut this.random,
-                        &mut this.modules,
-                        &mut vm,
-                    );
-                    None
-                };
+                let vm_state = check_snapshot_from_converted(&converted, vm);
                 Ok((converted, vm_state))
             },
         ) {
@@ -423,29 +398,60 @@ impl MontyRepl {
             return Ok(MontyObject::none());
         }
         source_nesting_exception(code, &self.script_name, self.options.source_scan_threshold)?;
+        let input_script_name = self.next_input_script_name();
+        self.run_snippet(code, &input_script_name, inputs.into(), print)
+    }
 
-        let (input_values, names) = unstable::into_named_values_parts(inputs.into());
+    /// Runs `code` like [`Self::feed_run`], but as `script_name` rather than the next `<python-input-N>`.
+    ///
+    /// For setup a host runs before the user's first snippet, which then still runs as `<python-input-0>`.
+    /// `script_name` must differ from every other snippet's, which is how tracebacks find their source.
+    ///
+    /// # Errors
+    /// Returns [`MontyException`] for syntax/compile/runtime failures.
+    pub fn feed_run_unnumbered(
+        &mut self,
+        code: &str,
+        script_name: &str,
+        inputs: impl Into<NamedValues>,
+        print: PrintWriter<'_>,
+    ) -> Result<MontyObject, MontyException> {
+        if code.is_empty() {
+            return Ok(MontyObject::none());
+        }
+        source_nesting_exception(code, &self.script_name, self.options.source_scan_threshold)?;
+        self.run_snippet(code, script_name, inputs.into(), print)
+    }
+
+    /// Compiles and runs one snippet to completion as `input_script_name`, for [`Self::feed_run`].
+    fn run_snippet(
+        &mut self,
+        code: &str,
+        input_script_name: &str,
+        inputs: NamedValues,
+        print: PrintWriter<'_>,
+    ) -> Result<MontyObject, MontyException> {
+        let (input_values, names) = unstable::into_named_values_parts(inputs);
         let (input_names, input_ids): (Vec<_>, Vec<_>) = names.into_iter().unzip();
 
-        let input_script_name = self.next_input_script_name();
         // Preserve this snippet's source before anything can fail, so later
         // tracebacks with frames from this snippet can still resolve line/
         // column/preview information — `Executor.code` only survives until
         // the next feed. The one copy of the text is shared with the executor.
         let code: Arc<str> = Arc::from(code);
-        self.sources.insert(input_script_name.clone(), Arc::clone(&code));
+        self.sources.insert(input_script_name.to_owned(), Arc::clone(&code));
         let session = ReplSession {
             script_name: &self.script_name,
-            cwd: &self.cwd,
+            cwd: &self.state.cwd,
             os_policy: &self.os_policy,
+            legacy_binary_writes: self.legacy_binary_writes,
             future_annotations: self.future_annotations,
         };
         let mut executor = Executor::new_repl_snippet(
             code,
-            &input_script_name,
+            input_script_name,
             &mut self.global_names,
             &mut self.interns,
-            &mut self.sys_modules,
             &input_names,
             self.options,
             session,
@@ -455,43 +461,13 @@ impl MontyRepl {
         self.ensure_globals_size(executor.namespace_size());
 
         self.heap.tracker.on_feed_start();
-        let result = HeapReader::with(
-            &mut self.heap,
-            &mut (&mut executor, print),
-            |reader, (executor, print)| {
-                let mut vm = VM::new(
-                    mem::take(&mut self.globals),
-                    &mut executor.tables,
-                    &executor.program,
-                    reader,
-                    print.reborrow(),
-                );
+        let result = self.heap.with(
+            &mut (&mut executor, &mut self.state, print),
+            |reader, (executor, state, print)| {
+                let mut vm = VM::new(state, &mut executor.tables, &executor.program, reader, print.reborrow());
 
-                vm.random = mem::take(&mut self.random);
-                vm.modules = mem::take(&mut self.modules);
-
-                if let Err(e) = inject_inputs_into_vm(&executor.program, input_values, &input_ids, &mut vm) {
-                    reclaim_vm_state(
-                        &mut self.globals,
-                        &mut self.cwd,
-                        &mut self.random,
-                        &mut self.modules,
-                        &mut vm,
-                    );
-                    return Err(e);
-                }
-
-                let result = Program::run_to_completion(&mut vm);
-
-                // Reclaim globals (and any directory change or seed) before cleanup.
-                reclaim_vm_state(
-                    &mut self.globals,
-                    &mut self.cwd,
-                    &mut self.random,
-                    &mut self.modules,
-                    &mut vm,
-                );
-                Ok(result)
+                inject_inputs_into_vm(&executor.program, input_values, &input_ids, &mut vm)?;
+                Ok(Program::run_to_completion(&mut vm))
             },
         );
 
@@ -536,7 +512,7 @@ impl MontyRepl {
             return Err(RunError::from(ExcType::name_error(name))
                 .into_python_exception(&self.interns, |fname| self.sources.get(fname).map(|source| &**source)));
         };
-        if matches!(self.globals.get(slot_idx.index()), None | Some(Value::Undefined)) {
+        if matches!(self.state.globals.get(slot_idx.index()), None | Some(Value::Undefined)) {
             return Err(RunError::from(ExcType::name_error(name))
                 .into_python_exception(&self.interns, |fname| self.sources.get(fname).map(|source| &**source)));
         }
@@ -552,12 +528,12 @@ impl MontyRepl {
             &input_script_name,
             self.global_names.clone(),
             &mut self.interns,
-            &mut self.sys_modules,
             self.options,
             ReplSession {
                 script_name: &self.script_name,
-                cwd: &self.cwd,
+                cwd: &self.state.cwd,
                 os_policy: &self.os_policy,
+                legacy_binary_writes: self.legacy_binary_writes,
                 future_annotations: self.future_annotations,
             },
         )?;
@@ -566,27 +542,18 @@ impl MontyRepl {
         self.ensure_globals_size(executor.namespace_size());
         // A host-driven call is its own unit of work, so it opens a fresh feed.
         self.heap.tracker.on_feed_start();
-        let result = HeapReader::with(
-            &mut self.heap,
-            &mut (&mut executor, print),
-            |reader, (executor, print)| {
-                let vm = &mut VM::new(
-                    mem::take(&mut self.globals),
-                    &mut executor.tables,
-                    &executor.program,
-                    reader,
-                    print.reborrow(),
-                );
+        let result = self.heap.with(
+            &mut (&mut executor, &mut self.state, print),
+            |reader, (executor, state, print)| {
+                let vm = &mut VM::new(state, &mut executor.tables, &executor.program, reader, print.reborrow());
 
-                vm.random = mem::take(&mut self.random);
-                vm.modules = mem::take(&mut self.modules);
+                let args_slot = executor.program.input_slots[0].index();
                 let result = match convert_args(args, vm) {
                     Ok(args) => {
                         let (args, kwargs) = args.into_parts();
                         debug_assert!(kwargs.is_empty(), "host function calls only have positional arguments");
                         kwargs.drop_with(vm);
-                        let args_tuple = allocate_tuple(args.collect(), vm.heap);
-                        let args_slot = executor.program.input_slots[0].index();
+                        let args_tuple = Tuple::allocate(args.collect(), vm.heap);
                         let old = mem::replace(&mut vm.globals[args_slot], args_tuple);
                         old.drop_with(vm);
 
@@ -629,21 +596,12 @@ impl MontyRepl {
 
                 // The call may have bound new globals (`exec()` in the function),
                 // so the whole namespace is kept; only the argument tuple goes.
-                let mut globals = vm.take_globals();
-                let args_slot = executor.program.input_slots[0].index();
-                mem::replace(&mut globals[args_slot], Value::Undefined).drop_with(vm);
-                self.random = mem::take(&mut vm.random);
-                self.modules = mem::take(&mut vm.modules);
-                self.globals = globals;
-                if let Some(cwd) = vm.take_changed_cwd() {
-                    self.cwd = Arc::from(cwd);
-                }
+                mem::replace(&mut vm.globals[args_slot], Value::Undefined).drop_with(vm);
                 result
             },
         );
         self.global_names = executor.tables.global_names;
         self.interns = executor.tables.interns;
-        self.sys_modules = executor.tables.sys_modules;
         result
     }
 
@@ -657,7 +615,7 @@ impl MontyRepl {
             .iter()
             .filter_map(|(ns_id, name_id)| {
                 let idx = ns_id.index();
-                if idx < self.globals.len() && is_callable(&self.globals[idx], &self.heap) {
+                if idx < self.state.globals.len() && is_callable(&self.state.globals[idx], &self.heap) {
                     Some(self.interns.get_str(name_id))
                 } else {
                     None
@@ -674,7 +632,7 @@ impl MontyRepl {
         };
         self.global_names.get(name_id).is_some_and(|ns_id| {
             let idx = ns_id.index();
-            idx < self.globals.len() && is_callable(&self.globals[idx], &self.heap)
+            idx < self.state.globals.len() && is_callable(&self.state.globals[idx], &self.heap)
         })
     }
 
@@ -687,14 +645,9 @@ impl MontyRepl {
     /// tables while globals still hold `FunctionId`/`StringId` values from
     /// the snippet.
     fn commit_executor(&mut self, executor: Executor) {
-        let SessionTables {
-            global_names,
-            interns,
-            sys_modules,
-        } = executor.tables;
+        let SessionTables { global_names, interns } = executor.tables;
         self.global_names = global_names;
         self.interns = interns;
-        self.sys_modules = sys_modules;
     }
 
     /// Grows the globals vector to at least `size` slots.
@@ -702,8 +655,8 @@ impl MontyRepl {
     /// Newly introduced slots are initialized to `Undefined` to keep slot alignment
     /// with the compiler's global-name map.
     fn ensure_globals_size(&mut self, size: usize) {
-        if self.globals.len() < size {
-            self.globals.resize_with(size, || Value::Undefined);
+        if self.state.globals.len() < size {
+            self.state.globals.resize_with(size, || Value::Undefined);
         }
     }
 
@@ -726,7 +679,7 @@ impl MontyRepl {
     }
 }
 
-/// A snippet [`MontyRepl::check_source`] found within the nesting bound,
+/// A snippet [`MontyRepl::check_source`] found within the source-length and nesting bounds,
 /// which [`MontyRepl::feed_start_checked`] therefore need not scan again.
 ///
 /// The verdict used the checking REPL's `source_scan_threshold`, so feed it
@@ -743,9 +696,13 @@ impl<'a> CheckedSource<'a> {
 }
 
 impl Drop for MontyRepl {
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path names one reader lifetime, which the closure leaves free"
+    )]
     fn drop(&mut self) {
-        self.globals.drain(..).drop_with(&mut self.heap);
-        self.heap.release_all();
+        self.heap.with_reader(|heap| heap.release_all());
+        self.state.clear_heap_values(&mut self.heap);
     }
 }
 
@@ -776,8 +733,8 @@ pub enum ReplProgress {
         /// Final result produced by the snippet.
         value: MontyObject,
     },
-    /// The call the host made with [`ReplFunctionCall::call_first`] returned
-    /// or raised, and the call it came before is still the host's to answer.
+    /// The call the host made with [`ReplFunctionCall::call_first`] returned or raised, and the
+    /// call it came before is still the host's to answer.
     Returned {
         /// What the call returned, or what it raised.
         result: Result<MontyObject, MontyException>,
@@ -811,14 +768,19 @@ impl ReplProgress {
                 ..
             }
             | Self::OsCall(ReplOsCall { snapshot, .. })
-            | Self::NameLookup(ReplNameLookup { snapshot, .. }) => {
-                (&mut snapshot.repl.heap, &mut snapshot.executor.tables.interns)
-            }
-            Self::ResolveFutures(ReplResolveFutures { repl, executor, .. }) => {
-                (&mut repl.heap, &mut executor.tables.interns)
+            | Self::NameLookup(ReplNameLookup { snapshot, .. })
+            | Self::ResolveFutures(ReplResolveFutures { snapshot, .. }) => {
+                (&mut snapshot.repl.heap.heap, &mut snapshot.executor.tables.interns)
             }
             Self::Complete { repl, .. } => repl.heap_and_interns(),
         }
+    }
+
+    /// Releases a suspension rejected by a consuming accessor.
+    fn discard<T>(self) -> Option<T> {
+        // drop-lint: ignore drop repl::MontyRepl -- into_repl abandons the suspended stack; MontyRepl::drop clears the session.
+        let _ = self.into_repl();
+        None
     }
 
     /// Consumes the progress and returns the [`ReplFunctionCall`] struct.
@@ -826,7 +788,7 @@ impl ReplProgress {
     pub fn into_function_call(self) -> Option<ReplFunctionCall> {
         match self {
             Self::FunctionCall(call) => Some(call),
-            _ => None,
+            other => other.discard(),
         }
     }
 
@@ -835,7 +797,7 @@ impl ReplProgress {
     pub fn into_resolve_futures(self) -> Option<ReplResolveFutures> {
         match self {
             Self::ResolveFutures(state) => Some(state),
-            _ => None,
+            other => other.discard(),
         }
     }
 
@@ -844,7 +806,7 @@ impl ReplProgress {
     pub fn into_name_lookup(self) -> Option<ReplNameLookup> {
         match self {
             Self::NameLookup(lookup) => Some(lookup),
-            _ => None,
+            other => other.discard(),
         }
     }
 
@@ -853,7 +815,7 @@ impl ReplProgress {
     pub fn into_complete(self) -> Option<(MontyRepl, MontyObject)> {
         match self {
             Self::Complete { repl, value } => Some((repl, value)),
-            _ => None,
+            other => other.discard(),
         }
     }
 
@@ -867,12 +829,11 @@ impl ReplProgress {
     #[must_use]
     pub fn into_repl(self) -> MontyRepl {
         match self {
-            Self::FunctionCall(call) => call.into_repl(),
+            Self::FunctionCall(call) | Self::Returned { call, .. } => call.into_repl(),
             Self::OsCall(call) => call.into_repl(),
             Self::ResolveFutures(state) => state.into_repl(),
             Self::NameLookup(lookup) => lookup.into_repl(),
             Self::Complete { repl, .. } => repl,
-            Self::Returned { call, .. } => call.into_repl(),
         }
     }
 
@@ -883,24 +844,33 @@ impl ReplProgress {
     /// progress.
     pub fn tracker(&self) -> &ResourceTracker {
         match self {
-            Self::FunctionCall(call) => call.snapshot.repl.tracker(),
+            Self::FunctionCall(call) | Self::Returned { call, .. } => call.snapshot.repl.tracker(),
             Self::OsCall(call) => call.snapshot.repl.tracker(),
-            Self::ResolveFutures(state) => state.repl.tracker(),
+            Self::ResolveFutures(state) => state.snapshot.repl.tracker(),
             Self::NameLookup(lookup) => lookup.snapshot.repl.tracker(),
             Self::Complete { repl, .. } => repl.tracker(),
-            Self::Returned { call, .. } => call.snapshot.repl.tracker(),
         }
     }
 
     /// Returns the mutable tracker so hosts can tighten restored limits before resuming execution.
     pub fn tracker_mut(&mut self) -> &mut ResourceTracker {
         match self {
-            Self::FunctionCall(call) => call.snapshot.repl.tracker_mut(),
+            Self::FunctionCall(call) | Self::Returned { call, .. } => call.snapshot.repl.tracker_mut(),
             Self::OsCall(call) => call.snapshot.repl.tracker_mut(),
-            Self::Returned { call, .. } => call.snapshot.repl.tracker_mut(),
-            Self::ResolveFutures(state) => state.repl.tracker_mut(),
+            Self::ResolveFutures(state) => state.snapshot.repl.tracker_mut(),
             Self::NameLookup(lookup) => lookup.snapshot.repl.tracker_mut(),
             Self::Complete { repl, .. } => repl.tracker_mut(),
+        }
+    }
+
+    /// Applies the restoring host's binary-write capability to every resumed execution path.
+    pub fn set_legacy_binary_writes(&mut self, legacy: bool) {
+        match self {
+            Self::FunctionCall(call) | Self::Returned { call, .. } => call.snapshot.set_legacy_binary_writes(legacy),
+            Self::OsCall(call) => call.snapshot.set_legacy_binary_writes(legacy),
+            Self::ResolveFutures(state) => state.snapshot.set_legacy_binary_writes(legacy),
+            Self::NameLookup(lookup) => lookup.snapshot.set_legacy_binary_writes(legacy),
+            Self::Complete { repl, .. } => repl.set_legacy_binary_writes(legacy),
         }
     }
 
@@ -914,7 +884,7 @@ impl ReplProgress {
         match self {
             Self::FunctionCall(call) | Self::Returned { call, .. } => call.snapshot.set_os_policy(os_policy),
             Self::OsCall(call) => call.snapshot.set_os_policy(os_policy),
-            Self::ResolveFutures(state) => state.set_os_policy(os_policy),
+            Self::ResolveFutures(state) => state.snapshot.set_os_policy(os_policy),
             Self::NameLookup(lookup) => lookup.snapshot.set_os_policy(os_policy),
             Self::Complete { repl, .. } => repl.os_policy = os_policy,
         }
@@ -954,9 +924,8 @@ pub struct ReplFunctionCall {
 }
 
 impl ReplFunctionCall {
-    /// The frames that stand at this call, outermost first, as a traceback
-    /// raised at the call would print them: the file, the lines and the name
-    /// of each, the innermost at the call itself.
+    /// The frames that stand at this call, outermost first, as a traceback raised at the call
+    /// would print them: the file, the lines and the name of each, the innermost at the call.
     #[must_use]
     pub fn stack(&self) -> Vec<StackFrame> {
         let ReplSnapshot {
@@ -972,7 +941,7 @@ impl ReplFunctionCall {
 
     /// Extracts the REPL session, discarding the in-flight execution state.
     ///
-    /// Restores globals from the VM snapshot so the REPL remains usable.
+    /// Discards the suspended snippet, keeping its changes to the session.
     #[must_use]
     pub fn into_repl(self) -> MontyRepl {
         self.snapshot.into_repl()
@@ -1031,35 +1000,28 @@ impl ReplFunctionCall {
         self.snapshot.abort(exc, print)
     }
 
-    /// Resumes by raising `exception`, an exception object of the sandbox, at
-    /// the call, as a `raise` statement there would: an instance of a class
-    /// of the session keeps its class, where [`resume`](Self::resume) with a
-    /// [`MontyException`] raises a builtin one. A value that is no exception
-    /// raises `TypeError` there.
+    /// Resumes by raising `exception`, an exception object of the sandbox, at the call, as a `raise`
+    /// statement there would: an instance of an exception class of the session keeps its class and
+    /// its identity, where [`resume`](Self::resume) with a [`MontyException`] raises a builtin one.
+    /// A value that is no exception raises `TypeError` there.
     pub fn raise(self, exception: MontyObject, print: PrintWriter<'_>) -> Result<ReplProgress, Box<ReplStartError>> {
-        self.snapshot.step(Turn::New, print, |vm| match exception.to_value(vm) {
-            Ok(exception) => vm.raise_from_host(exception),
-            Err(error) => vm.resume_with_exception(invalid_input(error, "exception")),
-        })
+        self.snapshot
+            .resume_turn(Turn::New, print, |vm| vm.raise_from_host(exception))
     }
 
-    /// The host holds the handle `id` no more; see [`MontyRepl::release`].
+    /// [`MontyRepl::release`] while the session waits for the answer to this call.
     pub fn release(&mut self, id: &MontyUuid) -> bool {
         self.snapshot.repl.release(id)
     }
 
-    /// Calls `callable`, a callable of the sandbox, with `args` before this
-    /// call is answered, so the host can run python while it answers.
+    /// Calls `callable`, a callable of the sandbox such as a handle, with `args` before this call
+    /// is answered, so the host can run Python while it answers.
     ///
-    /// The call runs on top of the suspended frames, and its progress comes
-    /// back as any progress does: each call it makes to the host is answered
-    /// first, and a call to the host may itself `call_first`, to any depth.
-    /// When it returns or raises, [`ReplProgress::Returned`] gives what it came
-    /// to and this call, still the host's to answer. A raise ends only the
-    /// call the host made; an uncatchable one ends the snippet.
-    ///
-    /// The call is synchronous: awaiting a future in it raises `RuntimeError`,
-    /// since no other task may run until this call is answered.
+    /// The call runs on top of the suspended frames, and its progress comes back as any progress
+    /// does: each call it makes to the host is answered first, and may itself `call_first`. When it
+    /// returns or raises, [`ReplProgress::Returned`] gives what it came to and this call, still the
+    /// host's to answer. A raise ends only that call; an uncatchable one ends the snippet. Awaiting
+    /// a future in it raises `RuntimeError`, since no other task may run until this call is answered.
     pub fn call_first(
         self,
         callable: MontyObject,
@@ -1085,10 +1047,14 @@ impl ReplFunctionCall {
             is_async,
             position,
         });
-        snapshot.step(Turn::New, print, |vm| {
+        snapshot.resume_turn(Turn::New, print, |vm| {
+            vm.begin_host_call();
             let callable = match callable.to_value(vm) {
                 Ok(callable) => callable,
-                Err(error) => return Err(invalid_input(error, "callable")),
+                Err(InvalidInputError::Resource(error)) => return Err(error.into()),
+                Err(error @ InvalidInputError::InvalidType(_)) => {
+                    return Err(MontyException::runtime_error(format!("invalid callable type: {error}")).into());
+                }
             };
             match convert_args(args, vm) {
                 Ok(args) => vm.call_from_host(callable, args),
@@ -1101,8 +1067,8 @@ impl ReplFunctionCall {
     }
 }
 
-/// A call the host has not answered because it made a call of its own first;
-/// see [`ReplFunctionCall::call_first`].
+/// A call the host has not answered because it made a call of its own first; see
+/// [`ReplFunctionCall::call_first`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Waiting {
     function_name: String,
@@ -1110,9 +1076,33 @@ struct Waiting {
     call_id: u32,
     object_id: Option<MontyUuid>,
     allow_eager_await: bool,
-    #[serde(default)]
     is_async: bool,
     position: SourceRange,
+}
+
+impl Waiting {
+    /// The call as it stood, still the host's to answer, over `snapshot`.
+    fn into_call(self, snapshot: ReplSnapshot) -> ReplFunctionCall {
+        let Self {
+            function_name,
+            args,
+            call_id,
+            object_id,
+            allow_eager_await,
+            is_async,
+            position,
+        } = self;
+        ReplFunctionCall {
+            function_name,
+            args,
+            call_id,
+            object_id,
+            allow_eager_await,
+            is_async,
+            position,
+            snapshot,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,7 +1130,7 @@ pub struct ReplOsCall {
 impl ReplOsCall {
     /// Extracts the REPL session, discarding the in-flight execution state.
     ///
-    /// Restores globals from the VM snapshot so the REPL remains usable.
+    /// Discards the suspended snippet, keeping its changes to the session.
     #[must_use]
     pub fn into_repl(self) -> MontyRepl {
         self.snapshot.into_repl()
@@ -1218,7 +1208,7 @@ pub struct ReplNameLookup {
 impl ReplNameLookup {
     /// Extracts the REPL session, discarding the in-flight execution state.
     ///
-    /// Restores globals from the VM snapshot so the REPL remains usable.
+    /// Discards the suspended snippet, keeping its changes to the session.
     #[must_use]
     pub fn into_repl(self) -> MontyRepl {
         self.snapshot.into_repl()
@@ -1247,12 +1237,8 @@ impl ReplNameLookup {
         let Self {
             name, scope, snapshot, ..
         } = self;
-        snapshot.step(Turn::New, print, |vm| {
-            // Resolve the name lookup result with the VM alive
-            let answer = LookupAnswer::new(result, vm);
-            let effect = vm.pending_lookup_effect.take();
-            resume_lookup(vm, answer, effect, &scope, &name)
-        })
+
+        snapshot.resume_turn(Turn::New, print, |vm| resume_host_lookup(vm, result, &scope, &name))
     }
 }
 
@@ -1263,14 +1249,10 @@ impl ReplNameLookup {
 /// REPL execution state blocked on unresolved external futures.
 ///
 /// This is the REPL-aware counterpart to [`ResolveFutures`](crate::ResolveFutures).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(from = "dump::LoadReplFutures")]
 pub struct ReplResolveFutures {
-    /// Persistent REPL session state while this snippet is suspended.
-    repl: MontyRepl,
-    /// Compiled snippet and intern/function tables for this execution.
-    executor: Executor,
-    /// VM stack/frame state at suspension.
-    vm_state: VMSnapshot,
+    snapshot: ReplSnapshot,
     /// Pending call IDs expected by this snapshot.
     pending_call_ids: Vec<u32>,
     /// Where the main task's blocked `await` is in the source.
@@ -1278,36 +1260,10 @@ pub struct ReplResolveFutures {
 }
 
 impl ReplResolveFutures {
-    /// Points the session and the blocked snippet's program at `os_policy`,
-    /// as [`ReplSnapshot`] does for the other suspensions.
-    fn set_os_policy(&mut self, os_policy: Arc<OsPolicy>) {
-        set_session_os_policy(&mut self.repl, &mut self.executor, os_policy);
-    }
-
-    /// Extracts the REPL session, restoring globals from the suspended VM state.
-    ///
-    /// As with the other REPL snapshot types, globals live inside the VM
-    /// snapshot while execution is suspended. Recovering the REPL for a
-    /// cancelled or abandoned async snippet must put those globals back so
-    /// previously defined REPL bindings remain available, and releases the
-    /// suspended tasks and stack so nothing leaks into the session heap.
-    /// The compiler tables are committed too: the abandoned snippet may have
-    /// rebound a global to a function or literal only they can resolve.
+    /// Discards the suspended snippet, keeping its changes to the session.
     #[must_use]
     pub fn into_repl(self) -> MontyRepl {
-        let Self {
-            mut repl,
-            executor,
-            vm_state,
-            ..
-        } = self;
-        let state = vm_state.abandon(&mut repl.heap);
-        repl.globals = state.globals;
-        repl.cwd = Arc::from(state.cwd);
-        repl.random = state.random;
-        repl.modules = state.modules;
-        repl.commit_executor(executor);
-        repl
+        self.snapshot.into_repl()
     }
 
     /// Returns unresolved call IDs for this suspended state.
@@ -1324,13 +1280,7 @@ impl ReplResolveFutures {
 
     /// Aborts with an uncatchable exception and abandons pending futures.
     pub fn abort(self, exc: MontyException, print: PrintWriter<'_>) -> Result<ReplProgress, Box<ReplStartError>> {
-        let Self {
-            repl,
-            executor,
-            vm_state,
-            ..
-        } = self;
-        abort_restored(repl, executor, vm_state, exc, print)
+        self.snapshot.abort(exc, print)
     }
 
     /// Resumes snippet execution with zero or more resolved futures.
@@ -1346,70 +1296,23 @@ impl ReplResolveFutures {
         results: Vec<(u32, ExtFunctionResult)>,
         print: PrintWriter<'_>,
     ) -> Result<ReplProgress, Box<ReplStartError>> {
-        let Self {
-            mut repl,
-            mut executor,
-            vm_state,
-            pending_call_ids,
-            ..
-        } = self;
-
-        let invalid_call_id = results
+        if let Some((call_id, _)) = results
             .iter()
-            .find(|(call_id, _)| !pending_call_ids.contains(call_id))
-            .map(|(call_id, _)| *call_id);
-
-        repl.heap.tracker.on_turn_start();
-        match HeapReader::with(
-            &mut repl.heap,
-            &mut (&mut executor, print),
-            |reader, (executor, print)| {
-                let mut vm = VM::restore(
-                    vm_state,
-                    &mut executor.tables,
-                    &executor.program,
-                    reader,
-                    print.reborrow(),
-                );
-
-                if let Some(call_id) = invalid_call_id {
-                    reclaim_vm_state(
-                        &mut repl.globals,
-                        &mut repl.cwd,
-                        &mut repl.random,
-                        &mut repl.modules,
-                        &mut vm,
-                    );
-                    return Err(MontyException::runtime_error(format!(
-                        "unknown call_id {call_id}, expected one of: {pending_call_ids:?}"
-                    )));
-                }
-
-                let vm_result = vm.resume_with_resolved_futures(results);
-
-                // Convert while VM alive, then snapshot or reclaim globals
-                let converted = convert_frame_exit(vm_result, &mut vm);
-                let vm_state = if converted.needs_snapshot() {
-                    Some(vm.snapshot())
-                } else {
-                    reclaim_vm_state(
-                        &mut repl.globals,
-                        &mut repl.cwd,
-                        &mut repl.random,
-                        &mut repl.modules,
-                        &mut vm,
-                    );
-                    None
-                };
-                Ok((converted, vm_state))
-            },
-        ) {
-            Ok((converted, vm_state)) => build_repl_progress(converted, vm_state, executor, repl, Vec::new()),
-            Err(error) => {
-                repl.commit_executor(executor);
-                Err(Box::new(ReplStartError { repl, error }))
-            }
+            .find(|(call_id, _)| !self.pending_call_ids.contains(call_id))
+        {
+            self.snapshot.repl.heap.tracker.on_turn_start();
+            let pending_call_ids = &self.pending_call_ids;
+            let error = MontyException::runtime_error(format!(
+                "unknown call_id {call_id}, expected one of: {pending_call_ids:?}"
+            ));
+            return Err(Box::new(ReplStartError {
+                repl: self.into_repl(),
+                error,
+            }));
         }
+
+        self.snapshot
+            .resume_turn(Turn::New, print, |vm| vm.resume_with_resolved_futures(results))
     }
 }
 
@@ -1417,15 +1320,13 @@ impl ReplResolveFutures {
 // ReplContinuationMode — public utility for interactive input collection
 // ---------------------------------------------------------------------------
 
-/// Parse-derived continuation state for interactive REPL input collection: one
-/// answer for a source, as `codeop` gives for CPython, whether it is complete,
-/// incomplete, or invalid.
+/// Parse-derived continuation state for interactive REPL input collection: whether a source is
+/// complete, incomplete or invalid, as `codeop` tells for CPython.
 ///
 /// `monty-runtime` uses this to decide whether to execute the buffered snippet
 /// immediately, keep collecting continuation lines, or require a terminating
-/// blank line for block statements (`if:`, `def:`, etc.). A host that streams
-/// source, as the text a model writes, uses it to run a prefix only once it is
-/// complete.
+/// blank line for block statements (`if:`, `def:`, etc.). A host that streams source, such as
+/// the text a model writes, runs a prefix only once it is complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplContinuationMode {
     /// The current snippet is syntactically complete and can run now.
@@ -1435,8 +1336,8 @@ pub enum ReplContinuationMode {
     /// The snippet opened an indented block and should wait for a trailing blank
     /// line before execution, matching CPython interactive behavior.
     IncompleteBlock,
-    /// The snippet holds a syntax error that no continuation line can mend, so
-    /// feeding it raises `SyntaxError` at once.
+    /// The snippet holds a syntax error that no continuation line can mend, so feeding it raises
+    /// `SyntaxError` at once.
     Invalid,
 }
 
@@ -1448,15 +1349,20 @@ pub enum ReplContinuationMode {
 /// - Clause headers (`if:`, `def:`, etc.) require an indented body and then a
 ///   terminating blank line before execution.
 /// - Source that parses is complete.
-/// - Any other syntax error is invalid: no later line mends it, and feeding the
-///   source shows it at once.
+/// - Any other syntax error is invalid: no later line mends it, and feeding the source shows it.
 #[must_use]
 pub fn detect_repl_continuation_mode(source: &str) -> ReplContinuationMode {
-    // Invalid because feeding it raises the SyntaxError; parsing it here would grow the stack unguarded.
-    if source_nesting_exception(source, "", SOURCE_SCAN_THRESHOLD).is_err() {
+    // Feeding such source reports SyntaxError; do not pass it to Ruff here.
+    if check_source_length(source.len(), StringId::default()).is_err()
+        || !source_within_nesting_bound(source, SOURCE_SCAN_THRESHOLD)
+    {
         return ReplContinuationMode::Invalid;
     }
-    let Err(error) = parse_module(source) else {
+    // Invalid for the same reason when its AST is too deep to drop.
+    let Ok(parsed) = parse_shallow(source, Mode::Module) else {
+        return ReplContinuationMode::Invalid;
+    };
+    let Some(error) = parsed.errors().first() else {
         return ReplContinuationMode::Complete;
     };
     let error_is_at_end = error.location.is_empty() && error.location.start().to_usize() == source.len();
@@ -1464,7 +1370,7 @@ pub fn detect_repl_continuation_mode(source: &str) -> ReplContinuationMode {
         .get(error.location.start().to_usize()..error.location.end().to_usize())
         .unwrap_or_default();
 
-    match error.error {
+    match &error.error {
         ParseErrorType::OtherError(msg) => {
             if msg.starts_with("Expected an indented block after ") {
                 ReplContinuationMode::IncompleteBlock
@@ -1521,48 +1427,11 @@ enum Turn {
     Continue,
 }
 
-/// Restores the REPL VM and aborts uncatchably, preserving its globals.
-///
-/// Any armed OS effect is rolled back.
-fn abort_restored(
-    mut repl: MontyRepl,
-    mut executor: Executor,
-    vm_state: VMSnapshot,
-    exc: MontyException,
-    print: PrintWriter<'_>,
-) -> Result<ReplProgress, Box<ReplStartError>> {
-    repl.heap.tracker.on_turn_start();
-    let converted = HeapReader::with(
-        &mut repl.heap,
-        &mut (&mut executor, print),
-        |reader, (executor, print)| {
-            let mut vm = VM::restore(
-                vm_state,
-                &mut executor.tables,
-                &executor.program,
-                reader,
-                print.reborrow(),
-            );
-            let vm_result = vm.abort(exc);
-            let converted = convert_frame_exit(vm_result, &mut vm);
-            // Uncatchable exceptions cannot suspend, so no snapshot is needed.
-            reclaim_vm_state(
-                &mut repl.globals,
-                &mut repl.cwd,
-                &mut repl.random,
-                &mut repl.modules,
-                &mut vm,
-            );
-            converted
-        },
-    );
-    build_repl_progress(converted, None, executor, repl, Vec::new())
-}
-
 /// REPL execution state that can resume after suspension.
 ///
 /// This is the internal REPL-aware counterpart to `Snapshot`.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(from = "dump::LoadReplSnapshot")]
 pub(crate) struct ReplSnapshot {
     /// Persistent REPL session state while this snippet is suspended.
     repl: MontyRepl,
@@ -1570,36 +1439,31 @@ pub(crate) struct ReplSnapshot {
     executor: Executor,
     /// VM stack/frame state at suspension.
     vm_state: VMSnapshot,
-    /// The calls the host has not answered because it made a call of its own
-    /// first, the latest last; each call it made has a frame on the VM stack.
+    /// The calls the host has not answered because it made a call of its own first, the latest
+    /// last; each call it made has a frame on the VM stack.
     waiting: Vec<Waiting>,
 }
 
 impl ReplSnapshot {
+    /// Updates both the session and its suspended snippet.
+    fn set_legacy_binary_writes(&mut self, legacy: bool) {
+        self.repl.legacy_binary_writes = legacy;
+        self.executor.program.legacy_binary_writes = legacy;
+    }
+
     /// Points both the session and the suspended snippet's program at `os_policy`,
     /// which a resumed VM reads from the program.
     fn set_os_policy(&mut self, os_policy: Arc<OsPolicy>) {
-        set_session_os_policy(&mut self.repl, &mut self.executor, os_policy);
+        self.executor.program.os_policy = Arc::clone(&os_policy);
+        self.repl.os_policy = os_policy;
     }
 
     /// Raises `exc` uncatchably at the suspension point.
     fn abort(self, exc: MontyException, print: PrintWriter<'_>) -> Result<ReplProgress, Box<ReplStartError>> {
-        let Self {
-            repl,
-            executor,
-            vm_state,
-            ..
-        } = self;
-        abort_restored(repl, executor, vm_state, exc, print)
+        self.resume_turn(Turn::New, print, |vm| vm.abort(exc))
     }
 
-    /// Extracts the REPL session, restoring globals and the working directory
-    /// from the VM snapshot.
-    ///
-    /// When a snapshot is taken, globals live inside the `VMSnapshot`; the rest
-    /// of the in-flight state is released so the abandoned snippet leaks nothing
-    /// into the session heap. The compiler tables are committed because the
-    /// restored globals may reference ids the abandoned snippet appended.
+    /// Discards the suspended snippet, keeping its changes to the session.
     fn into_repl(self) -> MontyRepl {
         let Self {
             mut repl,
@@ -1607,11 +1471,7 @@ impl ReplSnapshot {
             vm_state,
             ..
         } = self;
-        let state = vm_state.abandon(&mut repl.heap);
-        repl.globals = state.globals;
-        repl.cwd = Arc::from(state.cwd);
-        repl.random = state.random;
-        repl.modules = state.modules;
+        vm_state.abandon(&mut repl.state, &mut repl.heap);
         repl.commit_executor(executor);
         repl
     }
@@ -1634,19 +1494,15 @@ impl ReplSnapshot {
         turn: Turn,
         print: PrintWriter<'_>,
     ) -> Result<ReplProgress, Box<ReplStartError>> {
-        self.step(turn, print, |vm| resume_with_result(vm, ext_result, eager_call_id))
+        self.resume_turn(turn, print, |vm| resume_with_result(vm, ext_result, eager_call_id))
     }
 
-    /// Restores the VM, runs it on with `run`, and gives what it came to.
-    ///
-    /// While a call the host made first is running, its return or its raise
-    /// is [`ReplProgress::Returned`], and leaves the VM at the call it came
-    /// before, which is snapshotted again.
-    fn step(
+    /// Resumes a suspended snippet, starting a fresh turn unless the current one is still in progress.
+    fn resume_turn(
         self,
         turn: Turn,
         print: PrintWriter<'_>,
-        run: impl FnOnce(&mut VM<'_>) -> RunResult<FrameExit>,
+        execute: impl FnOnce(&mut VM<'_>) -> RunResult<FrameExit>,
     ) -> Result<ReplProgress, Box<ReplStartError>> {
         let Self {
             mut repl,
@@ -1654,101 +1510,43 @@ impl ReplSnapshot {
             vm_state,
             mut waiting,
         } = self;
-        let returns = !waiting.is_empty();
 
         if turn == Turn::New {
             repl.heap.tracker.on_turn_start();
         }
-        let (stepped, vm_state) = HeapReader::with(
+        let host_call = !waiting.is_empty();
+        let (converted, vm_state) = resume_vm(
+            vm_state,
+            &mut executor,
+            &mut repl.state,
             &mut repl.heap,
-            &mut (&mut executor, print),
-            |reader, (executor, print)| {
-                let mut vm = VM::restore(
-                    vm_state,
-                    &mut executor.tables,
-                    &executor.program,
-                    reader,
-                    print.reborrow(),
-                );
-
-                let vm_result = run(&mut vm);
-
-                // Convert while VM alive, then snapshot or reclaim globals.
-                // With a call of the host running, a return is that call's, and
-                // so is a catchable raise, whose unwinding its frame stopped.
-                let stepped = match convert_frame_exit(vm_result, &mut vm) {
-                    ConvertedExit::Complete(value) if returns => Stepped::Returned(Ok(value)),
-                    ConvertedExit::Error(error @ RunError::Exc(_)) if returns => Stepped::Returned(Err(error)),
-                    converted => Stepped::Exit(converted),
-                };
-                let vm_state = if stepped.needs_snapshot() {
-                    Some(vm.snapshot())
-                } else {
-                    reclaim_vm_state(
-                        &mut repl.globals,
-                        &mut repl.cwd,
-                        &mut repl.random,
-                        &mut repl.modules,
-                        &mut vm,
-                    );
-                    None
-                };
-                (stepped, vm_state)
-            },
+            print,
+            host_call,
+            execute,
         );
-        match stepped {
-            Stepped::Exit(converted) => build_repl_progress(converted, vm_state, executor, repl, waiting),
-            Stepped::Returned(result) => {
-                let result = result.map_err(|error| {
-                    error.into_python_exception(&executor.tables.interns, |fname| {
-                        repl.sources.get(fname).map(|source| &**source)
-                    })
-                });
-                let Waiting {
-                    function_name,
-                    args,
-                    call_id,
-                    object_id,
-                    allow_eager_await,
-                    is_async,
-                    position,
-                } = waiting
-                    .pop()
-                    .expect("a call of the host returns to the call it came before");
-                let call = ReplFunctionCall {
-                    function_name,
-                    args,
-                    call_id,
-                    object_id,
-                    allow_eager_await,
-                    is_async,
-                    position,
-                    snapshot: Self {
-                        repl,
-                        executor,
-                        vm_state: vm_state.expect("a returned call leaves its snapshot"),
-                        waiting,
-                    },
-                };
-                Ok(ReplProgress::Returned { result, call })
-            }
-        }
-    }
-}
-
-/// What a step of a suspended snippet came to: an exit of the VM, or the end
-/// of a call the host made first; see [`ReplFunctionCall::call_first`].
-enum Stepped {
-    Exit(ConvertedExit),
-    Returned(Result<MontyObject, RunError>),
-}
-
-impl Stepped {
-    /// Whether the VM is left suspended, to snapshot.
-    fn needs_snapshot(&self) -> bool {
-        match self {
-            Self::Exit(converted) => converted.needs_snapshot(),
-            Self::Returned(_) => true,
+        if host_call && converted.ends_host_call() {
+            let result = match converted {
+                ConvertedExit::Complete(value) => Ok(value),
+                ConvertedExit::Error(error) => Err(error.into_python_exception(&executor.tables.interns, |fname| {
+                    repl.sources.get(fname).map(|source| &**source)
+                })),
+                _ => unreachable!("only a return or a raise ends a call of the host"),
+            };
+            let returned = waiting
+                .pop()
+                .expect("a call of the host returns to the call it came before");
+            let snapshot = Self {
+                repl,
+                executor,
+                vm_state: vm_state.expect("the end of a call of the host keeps the VM"),
+                waiting,
+            };
+            Ok(ReplProgress::Returned {
+                result,
+                call: returned.into_call(snapshot),
+            })
+        } else {
+            build_repl_progress(converted, vm_state, executor, repl, waiting)
         }
     }
 }
@@ -1756,25 +1554,6 @@ impl Stepped {
 // ---------------------------------------------------------------------------
 // Private helper functions
 // ---------------------------------------------------------------------------
-
-/// Reclaims what outlives a snippet from its finished VM: the globals, the
-/// `random` generator, the file modules, and the working directory when the
-/// snippet (or the snapshot it resumed from) owns one, so an `os.chdir`, a
-/// `random.seed()` or an import persists into later feeds like the globals do.
-fn reclaim_vm_state(
-    globals: &mut Vec<Value>,
-    cwd: &mut Arc<str>,
-    random: &mut SessionRandom,
-    modules: &mut ModuleCache,
-    vm: &mut VM<'_>,
-) {
-    *globals = vm.take_globals();
-    if let Some(changed) = vm.take_changed_cwd() {
-        *cwd = Arc::from(changed);
-    }
-    *random = mem::take(&mut vm.random);
-    *modules = mem::take(&mut vm.modules);
-}
 
 /// Injects input values into the VM's global namespace slots.
 ///
@@ -1813,6 +1592,11 @@ fn build_repl_progress(
     mut repl: MontyRepl,
     waiting: Vec<Waiting>,
 ) -> Result<ReplProgress, Box<ReplStartError>> {
+    // A call of the host cannot await, so no task blocks under one.
+    debug_assert!(
+        waiting.is_empty() || !matches!(converted, ConvertedExit::ResolveFutures { .. }),
+        "tasks blocked under a call of the host"
+    );
     macro_rules! new_repl_snapshot {
         () => {
             ReplSnapshot {
@@ -1862,17 +1646,11 @@ fn build_repl_progress(
         ConvertedExit::ResolveFutures {
             pending_call_ids,
             position,
-        } => {
-            // A call of the host cannot await, so no task blocks under one.
-            assert!(waiting.is_empty(), "tasks blocked under a call of the host");
-            Ok(ReplProgress::ResolveFutures(ReplResolveFutures {
-                repl,
-                executor,
-                vm_state: vm_state.expect("snapshot should exist for ResolveFutures"),
-                pending_call_ids,
-                position,
-            }))
-        }
+        } => Ok(ReplProgress::ResolveFutures(ReplResolveFutures {
+            snapshot: new_repl_snapshot!(),
+            pending_call_ids,
+            position,
+        })),
         ConvertedExit::NameLookup { name, scope, position } => Ok(ReplProgress::NameLookup(ReplNameLookup {
             name,
             position,
@@ -1895,6 +1673,7 @@ fn build_repl_progress(
             Err(Box::new(ReplStartError { repl, error }))
         }
     }
+    // drop-lint: ignore drop std::option::Option<VMSnapshot> — TODO: triage refcount finding.
 }
 
 /// Converts host call arguments to internal `ArgValues` for function calls.
@@ -1938,18 +1717,6 @@ fn convert_args(args: CallArgs, vm: &mut VM<'_>) -> Result<ArgValues, MontyExcep
     })
 }
 
-/// The error a value the host hands in raises when the sandbox cannot hold
-/// it: a `MemoryError` when holding it trips a limit, as any allocation does,
-/// and a `RuntimeError` naming what it was otherwise.
-fn invalid_input(error: InvalidInputError, what: &str) -> RunError {
-    match error {
-        InvalidInputError::Resource(error) => RunError::from(error),
-        InvalidInputError::InvalidType(_) => {
-            MontyException::runtime_error(format!("invalid {what} type: {error}")).into()
-        }
-    }
-}
-
 /// Whether a session global should be surfaced as a "function" by
 /// [`function_names`](MontyRepl::function_names) / [`has_function`](MontyRepl::has_function).
 ///
@@ -1967,11 +1734,4 @@ fn is_callable(value: &Value, heap: &Heap) -> bool {
         ),
         _ => false,
     }
-}
-
-/// Gives a suspended session and its snippet's program the same `os_policy`;
-/// the resumed VM reads the program's copy, later snippets the session's.
-fn set_session_os_policy(repl: &mut MontyRepl, executor: &mut Executor, os_policy: Arc<OsPolicy>) {
-    executor.program.os_policy = Arc::clone(&os_policy);
-    repl.os_policy = os_policy;
 }

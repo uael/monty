@@ -1,0 +1,501 @@
+The uael/monty fork: the stubs bind exactly what its interpreter binds (callable, compile, globals, vars, GeneratorExit, list results of enumerate, reversed and zip), contextvars, string.templatelib, and the asyncio loop, task and CancelledError of its program loop.
+
+--- a/VERSIONS
++++ b/VERSIONS
+@@ -20,6 +20,7 @@
+ builtins: 3.0-
+ collections: 3.0-
+ colorsys: 3.0-
++contextvars: 3.7-
+ copy: 3.0-
+ csv: 3.0-
+ dataclasses: 3.7-
+@@ -52,6 +53,7 @@
+ stat: 3.0-
+ statistics: 3.4-
+ string: 3.0-
++string.templatelib: 3.14-
+ sys: 3.0-
+ textwrap: 3.0-
+ this: 3.0-
+--- a/asyncio.pyi
++++ b/asyncio.pyi
+@@ -3,12 +3,15 @@
+ 
+ __all__ = [
+     'ALL_COMPLETED',
++    'CancelledError',
+     'FIRST_COMPLETED',
+     'FIRST_EXCEPTION',
+     'InvalidStateError',
+     'Task',
+     'create_task',
++    'current_task',
+     'gather',
++    'get_running_loop',
+     'run',
+     'sleep',
+     'wait',
+@@ -19,6 +22,16 @@
+ 
+ class _Future(Awaitable[_T_co]):
+     def __await__(self) -> Generator[Any, None, _T_co]: ...
++
++class _LoopFuture(_Future[_T]):
++    """A future that `loop.create_future()` makes, which a program settles from outside a task."""
++    def set_result(self, result: _T, /) -> None: ...
++    def set_exception(self, exception: type | BaseException, /) -> None: ...
++    def exception(self) -> BaseException | None: ...
++
++class _EventLoop:
++    """The running loop, as `get_running_loop` gives it: what makes a future to settle from outside a task."""
++    def create_future(self) -> _LoopFuture[Any]: ...
+ 
+ class _HostFuture(_Future[_T_co]): ...
+ class _WaitFuture(_Future[_T_co]): ...
+@@ -36,6 +49,7 @@
+     def cancel(self, msg: object = None, /) -> Literal[False]: ...
+ 
+ class InvalidStateError(Exception): ...
++class CancelledError(BaseException): ...
+ 
+ FIRST_COMPLETED: Final = 'FIRST_COMPLETED'
+ FIRST_EXCEPTION: Final = 'FIRST_EXCEPTION'
+@@ -47,6 +61,8 @@
+ def run(main: _FutureLike[_T], /) -> _T: ...
+ def create_task(coro: Coroutine[Any, Any, _T] | _HostFuture[_T] | _WaitFuture[_T], *, name: object = None) -> Task[_T]: ...
+ def gather(*awaitables: _FutureLike[_T]) -> _Future[list[_T]]: ...
++def get_running_loop() -> _EventLoop: ...
++def current_task(loop: _EventLoop | None = None) -> Task[Any] | None: ...
+ def wait(
+     fs: Iterable[_Waitable],
+     *,
+--- a/builtins.pyi
++++ b/builtins.pyi
+@@ -1,6 +1,6 @@
+ # Modified from python/typeshed: Monty removes unsupported builtins.
+ 
+-import _sitebuiltins
++import _ast
+ import _typeshed
+ import sys
+ import types
+@@ -35,8 +35,9 @@
+     SupportsRXor,
+     SupportsWrite,
+ )
+-from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, MutableSet, Set as AbstractSet, Sized
++from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, MutableSet, Reversible, Set as AbstractSet, Sized
+ from io import BufferedRandom, BufferedReader, BufferedWriter, TextIOWrapper
++from os import PathLike
+ from types import CellType, CodeType, GenericAlias, TracebackType
+ 
+ # mypy crashes if any of {ByteString, Sequence, MutableSequence, Mapping, MutableMapping}
+@@ -1378,12 +1379,7 @@
+     def __hash__(self) -> int: ...
+     def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
+ 
+-@disjoint_base
+-class enumerate(Generic[_T]):
+-    def __new__(cls, iterable: Iterable[_T], start: int = 0) -> Self: ...
+-    def __iter__(self) -> Self: ...
+-    def __next__(self) -> tuple[int, _T]: ...
+-    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
++def enumerate(iterable: Iterable[_T], start: int = 0) -> list[tuple[int, _T]]: ...
+ 
+ @final
+ class range(Sequence[int]):
+@@ -1448,6 +1444,7 @@
+ def any(iterable: Iterable[object], /) -> bool: ...
+ def ascii(obj: object, /) -> str: ...
+ def bin(number: SupportsIndex, /) -> str: ...
++def callable(obj: object, /) -> TypeIs[Callable[..., object]]: ...
+ def chr(i: SupportsIndex, /) -> str: ...
+ 
+ if sys.version_info >= (3, 10):
+@@ -1455,9 +1452,49 @@
+     class _SupportsSynchronousAnext(Protocol[_AwaitableT_co]):
+         def __anext__(self) -> _AwaitableT_co: ...
+ 
+-copyright: _sitebuiltins._Printer
+-credits: _sitebuiltins._Printer
+-
++@overload
++def compile(
++    source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
++    filename: str | bytes | PathLike[Any],
++    mode: str,
++    flags: Literal[0],
++    dont_inherit: bool = False,
++    optimize: int = -1,
++    *,
++    _feature_version: int = -1,
++) -> CodeType: ...
++@overload
++def compile(
++    source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
++    filename: str | bytes | PathLike[Any],
++    mode: str,
++    *,
++    dont_inherit: bool = False,
++    optimize: int = -1,
++    _feature_version: int = -1,
++) -> CodeType: ...
++@overload
++def compile(
++    source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
++    filename: str | bytes | PathLike[Any],
++    mode: str,
++    flags: Literal[1024],
++    dont_inherit: bool = False,
++    optimize: int = -1,
++    *,
++    _feature_version: int = -1,
++) -> _ast.AST: ...
++@overload
++def compile(
++    source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
++    filename: str | bytes | PathLike[Any],
++    mode: str,
++    flags: int,
++    dont_inherit: bool = False,
++    optimize: int = -1,
++    *,
++    _feature_version: int = -1,
++) -> Any: ...
+ def delattr(obj: object, name: str, /) -> None: ...
+ 
+ @overload
+@@ -1512,8 +1549,6 @@
+         /,
+     ) -> None: ...
+ 
+-exit: _sitebuiltins.Quitter
+-
+ @disjoint_base
+ class filter(Generic[_T]):
+     @overload
+@@ -1546,10 +1581,9 @@
+ def getattr(o: object, name: str, default: dict[Any, Any], /) -> Any | dict[Any, Any]: ...
+ @overload
+ def getattr(o: object, name: str, default: _T, /) -> Any | _T: ...
++def globals() -> dict[str, Any]: ...
+ def hasattr(obj: object, name: str, /) -> bool: ...
+ def hash(obj: object, /) -> int: ...
+-
+-help: _sitebuiltins._Helper
+ 
+ if sys.version_info >= (3, 15):
+     def hex(integer: SupportsIndex, /) -> str: ...
+@@ -1576,9 +1610,6 @@
+ def isinstance(obj: object, class_or_tuple: _ClassInfo, /) -> bool: ...
+ def issubclass(cls: type, class_or_tuple: _ClassInfo, /) -> bool: ...
+ def len(obj: Sized, /) -> int: ...
+-
+-license: _sitebuiltins._Printer
+-
+ def locals() -> dict[str, Any]: ...
+ 
+ @disjoint_base
+@@ -1881,24 +1912,10 @@
+ def pow(base: _SupportsSomeKindOfPow, exp: float | int, mod: None = None) -> Any: ...
+ @overload
+ def pow(base: _SupportsSomeKindOfPow, exp: complex, mod: None = None) -> complex: ...
+-
+-quit: _sitebuiltins.Quitter
+-
+-@type_check_only
+-class _SupportsReversed(Protocol[_T_co]):
+-    def __reversed__(self) -> _T_co: ...
+-
+-@disjoint_base
+-class reversed(Generic[_T_co]):
+-    @overload
+-    def __new__(cls, sequence: _SupportsReversed[_T], /) -> _T: ...  # type: ignore[misc]
+-    @overload
+-    def __new__(cls, sequence: SupportsLenAndGetItem[_T_co], /) -> Self: ...
+-
+-    def __iter__(self) -> Self: ...
+-    def __next__(self) -> _T_co: ...
+-    def __length_hint__(self) -> int: ...
+-
++@overload
++def reversed(sequence: Reversible[_T], /) -> list[_T]: ...
++@overload
++def reversed(sequence: SupportsLenAndGetItem[_T], /) -> list[_T]: ...
+ def repr(obj: object, /) -> str: ...
+ 
+ # See https://github.com/python/typeshed/pull/9141
+@@ -1945,26 +1962,34 @@
+ def sum(iterable: Iterable[_SupportsSumNoDefaultT], /) -> _SupportsSumNoDefaultT | Literal[0]: ...
+ @overload
+ def sum(iterable: Iterable[_AddableT1], /, start: _AddableT2) -> _AddableT1 | _AddableT2: ...
+-
+-@disjoint_base
+-class zip(Generic[_T_co]):
+-    @overload
+-    def __new__(cls, *, strict: bool = False) -> zip[Any]: ...
+-    @overload
+-    def __new__(cls, iter1: Iterable[_T1], /, *, strict: bool = False) -> zip[tuple[_T1]]: ...
+-    @overload
+-    def __new__(cls, iter1: Iterable[_T1], iter2: Iterable[_T2], /, *, strict: bool = False) -> zip[tuple[_T1, _T2]]: ...
+-    @overload
+-    def __new__(
+-        cls, iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], /, *, strict: bool = False
+-    ) -> zip[tuple[_T1, _T2, _T3]]: ...
+-    @overload
+-    def __new__(
+-        cls, iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], iter4: Iterable[_T4], /, *, strict: bool = False
+-    ) -> zip[tuple[_T1, _T2, _T3, _T4]]: ...
+-    @overload
+-    def __new__(
+-        cls,
++@overload
++def vars(object: type, /) -> types.MappingProxyType[str, Any]: ...
++@overload
++def vars(object: Any = ..., /) -> dict[str, Any]: ...
++
++if sys.version_info >= (3, 10):
++    @overload
++    def zip(*, strict: bool = False) -> list[Any]: ...
++    @overload
++    def zip(iter1: Iterable[_T1], /, *, strict: bool = False) -> list[tuple[_T1]]: ...
++    @overload
++    def zip(iter1: Iterable[_T1], iter2: Iterable[_T2], /, *, strict: bool = False) -> list[tuple[_T1, _T2]]: ...
++    @overload
++    def zip(
++        iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], /, *, strict: bool = False
++    ) -> list[tuple[_T1, _T2, _T3]]: ...
++    @overload
++    def zip(
++        iter1: Iterable[_T1],
++        iter2: Iterable[_T2],
++        iter3: Iterable[_T3],
++        iter4: Iterable[_T4],
++        /,
++        *,
++        strict: bool = False,
++    ) -> list[tuple[_T1, _T2, _T3, _T4]]: ...
++    @overload
++    def zip(
+         iter1: Iterable[_T1],
+         iter2: Iterable[_T2],
+         iter3: Iterable[_T3],
+@@ -1973,10 +1998,9 @@
+         /,
+         *,
+         strict: bool = False,
+-    ) -> zip[tuple[_T1, _T2, _T3, _T4, _T5]]: ...
+-    @overload
+-    def __new__(
+-        cls,
++    ) -> list[tuple[_T1, _T2, _T3, _T4, _T5]]: ...
++    @overload
++    def zip(
+         iter1: Iterable[Any],
+         iter2: Iterable[Any],
+         iter3: Iterable[Any],
+@@ -1986,17 +2010,38 @@
+         /,
+         *iterables: Iterable[Any],
+         strict: bool = False,
+-    ) -> zip[tuple[Any, ...]]: ...
+-
+-    def __iter__(self) -> Self: ...
+-    def __next__(self) -> _T_co: ...
++    ) -> list[tuple[Any, ...]]: ...
++else:
++    @overload
++    def zip() -> list[Any]: ...
++    @overload
++    def zip(iter1: Iterable[_T1], /) -> list[tuple[_T1]]: ...
++    @overload
++    def zip(iter1: Iterable[_T1], iter2: Iterable[_T2], /) -> list[tuple[_T1, _T2]]: ...
++    @overload
++    def zip(iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], /) -> list[tuple[_T1, _T2, _T3]]: ...
++    @overload
++    def zip(
++        iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], iter4: Iterable[_T4], /
++    ) -> list[tuple[_T1, _T2, _T3, _T4]]: ...
++    @overload
++    def zip(
++        iter1: Iterable[_T1], iter2: Iterable[_T2], iter3: Iterable[_T3], iter4: Iterable[_T4], iter5: Iterable[_T5], /
++    ) -> list[tuple[_T1, _T2, _T3, _T4, _T5]]: ...
++    @overload
++    def zip(
++        iter1: Iterable[Any],
++        iter2: Iterable[Any],
++        iter3: Iterable[Any],
++        iter4: Iterable[Any],
++        iter5: Iterable[Any],
++        iter6: Iterable[Any],
++        /,
++        *iterables: Iterable[Any],
++    ) -> list[tuple[Any, ...]]: ...
+ 
+ if sys.version_info >= (3, 10):
+     from types import EllipsisType, NotImplementedType
+-
+-    # Backwards compatibility hack for folks who relied on the ellipsis type
+-    # existing in typeshed in Python 3.9 and earlier.
+-    ellipsis = EllipsisType
+ 
+     Ellipsis: EllipsisType
+     NotImplemented: NotImplementedType
+@@ -2024,6 +2069,7 @@
+         __notes__: list[str]
+         def add_note(self, note: str, /) -> None: ...
+ 
++class GeneratorExit(BaseException): ...
+ class KeyboardInterrupt(BaseException): ...
+ 
+ @disjoint_base
+@@ -2065,6 +2111,15 @@
+ @disjoint_base
+ class ImportError(Exception):
+     def __init__(self, message: str = "", /) -> None: ...
++
++@disjoint_base
++class ImportError(Exception):
++    def __init__(self, *args: object, name: str | None = None, path: str | None = None) -> None: ...
++    name: str | None
++    path: str | None
++    msg: str
++    if sys.version_info >= (3, 12):
++        name_from: str | None
+ 
+ class LookupError(Exception): ...
+ class MemoryError(Exception): ...
+@@ -2127,11 +2182,23 @@
+ 
+ @disjoint_base
+ class UnicodeDecodeError(ValueError):
+-    def __init__(self, message: str = "", /) -> None: ...
++    encoding: str
++    object: bytes
++    start: int
++    end: int
++    reason: str
++
++    def __init__(self, encoding: str, object: ReadableBuffer, start: int, end: int, reason: str, /) -> None: ...
+ 
+ @disjoint_base
+ class UnicodeEncodeError(ValueError):
+-    def __init__(self, message: str = "", /) -> None: ...
++    encoding: str
++    object: str
++    start: int
++    end: int
++    reason: str
++
++    def __init__(self, encoding: str, object: str, start: int, end: int, reason: str, /) -> None: ...
+ 
+ if sys.version_info >= (3, 11):
+     _BaseExceptionT_co = TypeVar("_BaseExceptionT_co", bound=BaseException, covariant=True, default=BaseException)
+--- a/contextvars.pyi
++++ b/contextvars.pyi
+@@ -1,3 +1,45 @@
+-from _contextvars import Context as Context, ContextVar as ContextVar, Token as Token, copy_context as copy_context
++# Based on python/typeshed's `stdlib/_contextvars.pyi`, narrowed to what Monty
++# implements and written as `contextvars` itself: there is no `_contextvars`
++# module to re-export from, so the two classes are declared here.
++#
++# `Context` and `copy_context()` are absent because Monty runs one implicit
++# context, and `Token.old_value` / `Token.MISSING` because a token exposes only
++# the variable it belongs to. Extend this in lockstep with
++# `crates/monty/src/modules/contextvars.rs`; see limitations/contextvars.md.
+ 
+-__all__ = ("Context", "ContextVar", "Token", "copy_context")
++from types import GenericAlias, TracebackType
++from typing import Any, Generic, TypeVar, final, overload
++
++from typing_extensions import Self
++
++_T = TypeVar('_T')
++_D = TypeVar('_D')
++
++@final
++class ContextVar(Generic[_T]):
++    @overload
++    def __new__(cls, name: str) -> Self: ...
++    @overload
++    def __new__(cls, name: str, *, default: _T) -> Self: ...
++    def __hash__(self) -> int: ...
++    @property
++    def name(self) -> str: ...
++    @overload
++    def get(self) -> _T: ...
++    @overload
++    def get(self, default: _T, /) -> _T: ...
++    @overload
++    def get(self, default: _D, /) -> _D | _T: ...
++    def set(self, value: _T, /) -> Token[_T]: ...
++    def reset(self, token: Token[_T], /) -> None: ...
++    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
++
++@final
++class Token(Generic[_T]):
++    @property
++    def var(self) -> ContextVar[_T]: ...
++    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
++    def __enter__(self) -> Self: ...
++    def __exit__(
++        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None, /
++    ) -> None: ...
+--- a/string/templatelib.pyi
++++ b/string/templatelib.pyi
+@@ -1,36 +1,30 @@
++# Monty's surface of a template string: the module is a namespace for the two
++# types, so `isinstance(t, Template)` and annotations resolve, and each type
++# builds one as CPython does.
+ from collections.abc import Iterator
+-from types import GenericAlias
+-from typing import Any, Generic, Literal, TypeVar, final, overload
+-
+-_T = TypeVar("_T")
++from typing import Any, Literal, final
+ 
+ @final
+-class Template:  # TODO: consider making `Template` generic on `TypeVarTuple`
++class Template:
+     strings: tuple[str, ...]
+-    interpolations: tuple[Interpolation[Any], ...]
++    interpolations: tuple[Interpolation, ...]
+ 
+-    def __new__(cls, *args: str | Interpolation[Any]) -> Template: ...
+-    def __iter__(self) -> Iterator[str | Interpolation[Any]]: ...
+-    def __add__(self, other: Template, /) -> Template: ...
+-    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
++    def __new__(cls, *args: str | Interpolation) -> Template: ...
++    def __iter__(self) -> Iterator[str | Interpolation]: ...
+     @property
+-    def values(self) -> tuple[Any, ...]: ...  # Tuple of interpolation values, which can have any type
++    def values(self) -> tuple[Any, ...]: ...
+ 
+ @final
+-class Interpolation(Generic[_T]):
+-    value: _T
++class Interpolation:
++    value: Any
+     expression: str
+-    conversion: Literal["a", "r", "s"] | None
++    conversion: Literal['a', 'r', 's'] | None
+     format_spec: str
+ 
+-    __match_args__ = ("value", "expression", "conversion", "format_spec")
+-
+     def __new__(
+-        cls, value: _T, expression: str = "", conversion: Literal["a", "r", "s"] | None = None, format_spec: str = ""
+-    ) -> Interpolation[_T]: ...
+-    def __class_getitem__(cls, item: Any, /) -> GenericAlias: ...
+-
+-@overload
+-def convert(obj: _T, /, conversion: None) -> _T: ...
+-@overload
+-def convert(obj: object, /, conversion: Literal["r", "s", "a"]) -> str: ...
++        cls,
++        value: Any,
++        expression: str = '',
++        conversion: Literal['a', 'r', 's'] | None = None,
++        format_spec: str = '',
++    ) -> Interpolation: ...

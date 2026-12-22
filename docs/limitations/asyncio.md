@@ -5,62 +5,63 @@ external calls. The sandbox schedules its own tasks; host event loops execute ex
 
 ## Module surface
 
-The `asyncio` module exposes three functions and one exception class:
+The `asyncio` module exposes these functions, the `Task` type and one exception:
 
 - `asyncio.run(coro)` — runs a coroutine to completion. Returns the value
     the coroutine `return`s, or re-raises an exception from it.
+- `asyncio.create_task(coro, *, name=None)` — schedules a coroutine, or adopts
+    a pending host future, as an `asyncio.Task`. See
+    [below](#asynciotask-and-create_task).
+    While a program set its own loop, it gives what that loop's `create_task` makes.
 - `asyncio.gather(*awaitables)` — runs awaitables concurrently and returns
     a list of results. Always behaves as `return_exceptions=False`.
+    Accepts coroutines, gather futures, wait futures, host futures and `Task`s.
     Any keyword argument is rejected with
     `NotImplementedError: gather() does not yet support keyword arguments`,
     where CPython raises
     `TypeError: gather() got an unexpected keyword argument 'X'` because
     `return_exceptions` is a real kwarg there.
+- `asyncio.wait(fs, *, timeout=None, return_when=ALL_COMPLETED)` — waits for
+    `Task`s and host futures, returning `(done, pending)` sets. See
+    [below](#asynciowait).
 - `asyncio.sleep(delay, result=None)` — waits as the session's `sleep` setting
     says, then produces `result`. See
     [below](#asynciosleep-waits-at-the-call-not-at-the-await).
-- `asyncio.get_running_loop()` — proof that a loop is running, which here it
-    always is, so it never raises the `RuntimeError` CPython raises outside
-    one, not even at module level. What comes back answers `is_running()`
-    (always `True`) and `is_closed()` (always `False`) and **nothing else**:
-    `create_future`, `call_soon`, `run_until_complete` and the rest of the loop
-    API raise `AttributeError`. Each call makes a new object, so
-    `get_running_loop() is get_running_loop()` is `False` where CPython hands
-    back the one running loop.
-- `asyncio.current_task()` — always `None`. CPython answers `None` outside a
-    task and a `Task` inside one; Monty schedules coroutines without giving a
-    program an object for one, so a program that tells its runs apart by
-    `id(current_task())` sees one identity for all of them.
+- `asyncio.Task` — the type returned by `create_task`; constructing one
+    directly is not supported.
+- `asyncio.InvalidStateError` — raised by `Task.result()` and `Task.exception()`
+    while the task is pending.
+- `asyncio.FIRST_COMPLETED`, `asyncio.FIRST_EXCEPTION` and
+    `asyncio.ALL_COMPLETED` — the `wait` completion constants.
+- `asyncio.get_running_loop()` — the loop that the program set, or else an
+    `EventLoop` that answers `is_running()` (always `True`) and `is_closed()`
+    (always `False`) and nothing else. It never raises the `RuntimeError` that
+    CPython raises outside a loop, not even at module level, and each call makes
+    a new object, where CPython gives the one running loop.
+- `asyncio.current_task()` — always `None`, also inside a task, where CPython
+    gives the `Task`.
 - `asyncio._set_running_loop(loop)` and `asyncio._get_running_loop()` — set and
     read the loop of a program, as a loop written in Python sets itself in
-    CPython; `None` clears it. While one is set, `get_running_loop()` gives it,
-    `create_task(coro)` gives what its `create_task` makes, and `gather(...)`
-    asks it for a task of each coroutine and for the future it gives, which is
-    done with the results in order, or with the first exception or cancel of a
-    child, as CPython's gather. The program steps its tasks by hand. The loop
-    must answer `create_task` and `create_future`, and each child
+    CPython; `None` clears it. A dump keeps it. While one is set,
+    `get_running_loop()` gives it, `create_task(coro)` gives what its
+    `create_task` makes, and `gather(...)` asks it for a task of each coroutine
+    and for the future that it gives. That future is done with the results in
+    order, or with the first exception or cancel of a child, as CPython's gather.
+    The loop must answer `create_task` and `create_future`, and each child
     `add_done_callback`, `done`, `cancelled`, `exception`, `result` and
     `_make_cancelled_error`, as an `asyncio.Future` does. Where CPython wraps an
     object with `__await__` in a coroutine before it gives it to the loop, the
     loop takes it as it is here.
-- `asyncio.create_task(coro)` — needs a loop that the program set, and raises
-    `RuntimeError` with none, since Monty makes no task of its own.
-- `asyncio.CancelledError` — raisable and catchable, but **nothing in Monty
-    raises it**: no await is ever cancelled. A sibling of a failing `gather()`
-    keeps running rather than having this raised at its `await`
-    ([below](#siblings-left-running-by-a-failed-gather-only-advance-while-something-else-suspends)).
-    It reprs as `asyncio.exceptions.CancelledError('...')` where CPython gives
-    `CancelledError('...')`, like the other qualified exception classes (see
-    [exceptions.md](exceptions.md)).
 
 Not implemented (raise `AttributeError`):
 
-`wait`, `wait_for`, `shield`, `to_thread`,
-`new_event_loop`, `get_event_loop`, `Queue`, `Lock`,
-`Semaphore`, `Event`, `Future`, `Task`, `TaskGroup`, `timeout`,
+`wait_for`, `shield`, `to_thread`,
+`new_event_loop`, `get_event_loop`,
+`all_tasks`, `Queue`, `Lock`,
+`Semaphore`, `Event`, `Future`, `TaskGroup`, `timeout`,
 `timeout_at`, `Timeout`, `as_completed`, `iscoroutine`, `ensure_future`,
-`InvalidStateError`, the whole `asyncio.subprocess` / `asyncio.streams` /
-`asyncio.protocols` surface.
+the whole `asyncio.subprocess` / `asyncio.streams` / `asyncio.protocols`
+surface.
 
 `asyncio.timeout()` / `asyncio.timeout_at()` would be unreachable in any
 case: they are async context managers, and `async with` is rejected at parse
@@ -71,27 +72,133 @@ time (see [language.md](language.md)).
 - `async def` functions and `await` work; coroutines can call each other.
 - **Coroutines are single-shot.** Awaiting the same coroutine object twice
     raises `RuntimeError`. Store the *result*, not the coroutine, if you need
-    it again. `send()`, `throw()` and `close()` drive one by hand, as they
-    drive a generator (see [generators.md](generators.md)); one that has
-    already run refuses all three but `close()` with the same `RuntimeError`.
-- **`cr_frame`, `cr_running`, `cr_code`, `cr_await`** and the rest of the
-    introspection attributes are absent, and so is `__await__` on a coroutine.
-    Reading `send`, `throw` or `close` rather than calling it raises
-    `AttributeError`, as it does on a generator.
-- **A coroutine that is never awaited says nothing.** CPython warns
-    `RuntimeWarning: coroutine 'f' was never awaited` when it is collected;
-    Monty has no warnings.
+    it again.
 - `await` on a non-awaitable raises `TypeError`.
 - `async for` and `async with` are **rejected at parse time** (see
     [language.md](language.md)). Async iteration and async context-manager
     protocols do not exist.
 - Async comprehensions (`[x async for x in ...]`) are rejected at parse
     time.
-- **`asyncio.run()` takes only what drives its own wait**: a coroutine, a
-    gather future or an external function call future. An object with
-    `__await__` is refused with
-    `TypeError: '{type}' object can't be awaited`, where CPython awaits it.
-    An ordinary `await` accepts it.
+- Awaitables are coroutines from `async def`, objects whose class defines
+    `__await__`, gather futures, wait futures, `Task`s, and external function
+    call futures returned by host bindings. A generator is not awaitable, and
+    `types.coroutine` does not exist to make it one.
+- Coroutine objects have `send()`, `throw()` and `close()`, with the
+    divergences [generators.md](generators.md) lists for generators. `cr_frame`,
+    `cr_code`, `cr_running`, `cr_await`, `cr_suspended`, `__name__` and
+    `__qualname__` raise `AttributeError`.
+- **A task's coroutine is spent once the task starts it.** Awaiting it or
+    calling `send()` on it while the task runs raises
+    `RuntimeError: cannot reuse already awaited coroutine`. CPython raises
+    `RuntimeError: coroutine is being awaited already` for the `await`, and its
+    `send()` resumes the coroutine.
+- **A value an `__await__` yields up to a task raises at the task's own
+    coroutine.** `RuntimeError: Task got bad yield: <repr>` is raised at the
+    `await` in the coroutine the task runs (the one passed to `asyncio.run`,
+    `create_task` or `gather`). CPython raises it first at the `yield` inside
+    `__await__`, then up through each coroutine awaiting it.
+
+## `asyncio.Task` and `create_task`
+
+`create_task(coro, *, name=None)` wraps a coroutine in a `Task` and makes it
+runnable; the body first runs when the scheduler next switches tasks, not during
+the call. A task can be awaited from several coroutines, and awaiting a finished
+task returns its cached result (or re-raises its cached exception).
+
+`name` is converted with `str()`. `get_name()` and `set_name()` work, and
+`repr()` follows CPython's `<Task pending name='...'>` /
+`<Task finished name='...'>` shape. `done()`, `result()`, `exception()` and
+`cancelled()` exist. `cancelled()` is always `False`: Monty never cancels a
+task. `cancel()` on a pending task raises `NotImplementedError` instead of
+stopping it.
+Each `exception()` call builds a new exception object, so
+`task.exception() is task.exception()` is `False`, and neither is the object an
+`await task` raises.
+
+`context=` and `eager_start=` are rejected as unexpected keyword arguments;
+`create_task` accepts only `name`.
+
+These `Task` attributes raise `AttributeError`: `cancelling`, `uncancel`,
+`set_result`, `set_exception`, `add_done_callback`, `remove_done_callback`,
+`get_stack`, `print_stack`, `get_loop` and `get_context`. (`add_done_callback`
+appears in CPython's single-awaitable `wait()` error, which Monty reproduces
+verbatim.)
+
+Automatic names are `Task-N`, starting at `Task-2` because the running task is
+`Task-1`. `gather()` does not create `Task` objects, so its children consume no
+numbers: after `gather(f(), f())`, CPython's next `create_task` is `Task-4`
+while Monty's is `Task-2`.
+
+A host future returned by an external binding is also accepted. It is adopted
+rather than spawned: resolving the host call completes the `Task`. In Monty such
+a future's `type(...).__name__` is `coroutine`, where CPython reports `Future`;
+`wait`'s single-awaitable error still names it `Future`, matching CPython.
+An already-resolved or already-failed host future starts the task in that state.
+
+A `wait()` future is accepted too. It is adopted like a host future: creating
+the task commits the wait immediately, and the wait result completes the
+`Task`. A catchable invalid wait is stored as the task's failure and raised
+when the task is awaited, not from `create_task`; a terminal error such as a
+resource limit aborts `create_task` instead.
+
+Because the wait is committed by `create_task`, its result is computed before
+any queued task runs: `create_task(wait(tasks, timeout=0))` reports every
+not-yet-finished input as pending, where CPython's task would first let the
+already-ready tasks step.
+
+Constructing `asyncio.Task(...)` directly is unsupported, and `asyncio.Task[int]`
+raises `TypeError: type '_asyncio.Task' is not subscriptable` where CPython
+returns a generic alias.
+
+## `asyncio.wait`
+
+`wait(fs, *, timeout=None, return_when=ALL_COMPLETED)` returns `(done, pending)`
+sets of `Task`s and host futures. `fs` is truth-tested when the future is first
+awaited: a falsy argument raises
+`ValueError: Set of Tasks/Futures is empty.` before iteration, matching
+CPython's `if not fs`. A truthy empty iterator is collected and then raises the
+same error here, where CPython raises `AssertionError: Set of Futures is empty.`
+
+Only `Task`s and host futures are accepted. A `gather()` future is rejected,
+where CPython accepts any `Future`. A single awaitable raises
+`TypeError: expect a list of futures, not <type>`. A coroutine inside the
+iterable raises
+`TypeError: Passing coroutines is forbidden, use tasks explicitly.`, and any
+other element fails with
+`AttributeError: '<type>' object has no attribute 'add_done_callback'`.
+Duplicate inputs are deduplicated by identity.
+
+`return_when` accepts values equal to the three module constants, matching
+CPython's membership test; any other value raises
+`ValueError: Invalid return_when value: <value>`. A timed-out wait
+returns the tasks still pending instead of raising. `timeout` is converted and
+its timer starts when `wait()` is called, not at the first `await`, matching
+the early-start behaviour of [`sleep`](#asynciosleep-waits-at-the-call-not-at-the-await).
+Zero, negative and NaN timeouts expire immediately. Under the `'system'` sleep
+setting the timeout is capped like a sleep: ten seconds by default, so
+`timeout=3600` fires after ten seconds unless the host raises the cap.
+
+Because the timer starts at the call, a host that answers sleeps inline (standard
+Rust execution, the CLI, sync `call_host` handlers) blocks inside `wait()` for
+the whole timeout before any task runs, even when the inputs would finish at
+once. The timer is a sleep like any other: it counts against `max_suspensions`
+when it suspends and, under `'system'`, against `max_total_sleep` for its full
+length, even if the wait completes early.
+
+A host rejection of the timeout timer counts as an elapsed timeout whether the
+host answers with a future or an inline sleep result.
+
+The returned value is a single-use wait future, like CPython's `wait` coroutine:
+awaiting it twice raises `RuntimeError: cannot reuse already awaited coroutine`.
+Unlike a CPython coroutine it is unhashable: `hash(asyncio.wait(...))` raises
+`TypeError: unhashable type: 'coroutine'`.
+Tasks in the `fs` list may be waited again in later `wait` calls.
+
+Completion sets can differ when several inputs become ready before the waiter
+resumes. CPython drains every ready callback before returning, so it may report
+all of them in `done`; Monty resumes the waiter after the first, so another
+ready input can still be in `pending` and not yet `done()`. Awaiting it normally
+finishes it.
 
 ## `asyncio.sleep()` waits at the call, not at the `await`
 
@@ -101,11 +208,12 @@ The session's `sleep` setting determines concurrency (see [time.md](time.md)):
 
 - `'system'`: all pools answer with futures, so gathered sleeps overlap and sibling tasks can run meanwhile.
     Standard Rust execution and the CLI wait inline, making gathered sleeps sequential.
+    Other ready tasks run after the inline wait returns, not during it.
     An immediately awaited sleep may be answered eagerly if no other task can run.
 - `'call_host'`: async handlers in `AsyncMonty` and JavaScript allow gathered sleeps to overlap.
     `OSAccess` is async by default under `AsyncMonty`.
     Sync handlers, including `Monty` callbacks, wait sequentially; results are unchanged.
-- `'zero'`: the awaitable settles immediately without yielding to sibling tasks, unlike CPython's `sleep(0)`.
+- `'zero'`: the awaitable settles immediately; awaiting it still lets ready sibling tasks run once.
     Zero-delay system sleeps also settle without a round trip.
     Under `'call_host'`, a handler returning a pending future allows sibling tasks to run even for zero delay.
 
@@ -232,6 +340,6 @@ CPython nests gathers as deeply as memory allows, and the depth costs nothing be
 Monty holds a walk frame per level while it commits the nest, so awaiting a deep nest costs memory on top of what the
 nest already occupies.
 A session with `max_memory` set can therefore build a nest it cannot await: the `await` ends the run with
-`MemoryError: memory limit exceeded`, which sandboxed code cannot catch (see [resource_limits.md](resource_limits.md)).
+`MemoryError: memory limit exceeded`, which sandboxed code cannot catch (see [memory limits](../resource-limits.md#memory)).
 The nesting is not charged against the recursion limit in either interpreter, and a session with no memory limit has
 no bound to hit.

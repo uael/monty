@@ -1,17 +1,24 @@
 # `ast` module
 
-The module holds one name: `PyCF_ALLOW_TOP_LEVEL_AWAIT`, the flag
-[`compile()`](eval_exec.md) takes so a body that awaits at its top level
-compiles as one that may.
+Monty exposes `ast.literal_eval(node_or_string)` for string input, and `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT`, the flag of
+`compile()` that lets a snippet await at its top level (see [eval_exec.md](eval_exec.md#top-level-await)).
+The AST node classes, `ast.parse()`, the other `PyCF_*` flags and the rest of the module are unavailable.
 
-Everything else raises `AttributeError`.
-Monty parses with ruff and exposes no syntax tree, so the node classes
-(`ast.Module`, `ast.Expr`, `ast.Name`, …), `parse()`, `unparse()`, `dump()`,
-`walk()`, `literal_eval()`, `NodeVisitor` and `NodeTransformer` have nothing
-behind them.
+- A non-string argument raises `ValueError` without calling its `__repr__`.
+- A `ValueError` for an unsupported expression omits the AST node's representation.
+- Syntax diagnostics use Monty's parser messages. Invalid indentation raises `SyntaxError`.
+- Ruff rejects some Unicode character names that CPython accepts. For example, `\N{TANGUT IDEOGRAPH-17000}` raises
+    `SyntaxError`. Use the numeric escape `\U00017000` for the same character.
+- Lone surrogate escapes such as `\ud800` decode to U+FFFD because Monty strings store UTF-8.
+- Monty's source nesting limit bounds parsing and conversion. A deeply nested input can raise `SyntaxError`.
 
-The other compile flags CPython exports here are absent too:
-`PyCF_ONLY_AST`, `PyCF_TYPE_COMMENTS`, `PyCF_OPTIMIZED_AST`,
-and the `__future__` feature flags.
-`compile()` accepts `0` and `PyCF_ALLOW_TOP_LEVEL_AWAIT` and rejects every
-other value with `ValueError: compile(): unrecognised flags`.
+## Literal input
+
+`ast.literal_eval('[-1 + 2j, 3 - 4j]')` returns a list of two complex numbers.
+These forms accept a real literal with an optional sign on the left and a bare imaginary literal on the right.
+`ast.literal_eval('1 + 2')` and `ast.literal_eval('1 + -2j')` raise `ValueError`.
+`eval()` returns `3` and `1-2j` for the same strings.
+
+Parsing converts raw carriage returns and CRLF pairs to line feeds, including inside quoted literals.
+Nonzero decimal integer literals with more than 4,300 digits raise `SyntaxError`.
+All-zero literals are exempt from the digit limit.

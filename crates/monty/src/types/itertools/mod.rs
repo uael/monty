@@ -62,8 +62,7 @@ use crate::{
     bytecode::{CallResult, VM},
     exception_private::RunResult,
     heap::{HeapId, HeapItem, HeapObjectRead},
-    types::{LazyHeapSet, PyTrait, Type},
-    value::Value,
+    types::{LazyHeapSet, PyTrait, Type, TypeRef},
 };
 
 /// The state of one `itertools` iterator, whichever adaptor produced it.
@@ -323,6 +322,10 @@ impl HeapItem for ItertoolsIter {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, ItertoolsIter> {
+    fn py_length_hint(&self, vm: &VM<'h>) -> usize {
+        self.get(vm.heap).size_hint()
+    }
+
     fn py_is_iterator(&self, _: &VM<'h>) -> bool {
         true
     }
@@ -331,18 +334,8 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, ItertoolsIter> {
         true
     }
 
-    fn py_type(&self, vm: &VM<'h>) -> Type {
-        self.get(vm.heap).py_type()
-    }
-
-    /// `None` for every adaptor: CPython exposes remaining counts through
-    /// `__length_hint__`, never `__len__`.
-    fn py_len(&self, _: &VM<'h>) -> Option<usize> {
-        None
-    }
-
-    fn py_eq_impl(&self, _: &Value, _: &mut VM<'h>) -> RunResult<Option<bool>> {
-        Ok(None)
+    fn py_type(&self, vm: &VM<'h>) -> TypeRef {
+        self.get(vm.heap).py_type().into()
     }
 
     fn py_iter(&self, vm: &mut VM<'h>) -> RunResult<CallResult> {
@@ -354,7 +347,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, ItertoolsIter> {
     /// adaptor that answers from its own state never does. Charging it up front
     /// made a spent `batched`, a latched `takewhile` or an `accumulate` yielding
     /// its `initial` cost a level it never spent.
-    fn py_next(&mut self, vm: &mut VM<'h>) -> RunResult<Option<Value>> {
+    fn py_next(&mut self, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
         match self.get(vm.heap).kind() {
             Kind::Count => count::next(self, vm),
             Kind::Repeat => repeat::next(self, vm),
@@ -380,6 +373,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, ItertoolsIter> {
             Kind::Tee => tee::next(self, vm),
             Kind::TeeBlock => Ok(tee::block_next()),
         }
+        .map(|item| item.map(CallResult::Value))
     }
 
     /// Only `count` and `repeat` carry a custom `repr`; every other adaptor

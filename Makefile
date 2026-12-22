@@ -32,8 +32,8 @@ DATATEST_PYTHON = LC_ALL=$(DATATEST_LOCALE) $(shell p=$$(uv run --no-sync python
 
 .PHONY: install-py
 install-py: .uv ## Install python dependencies
-	# --only-dev avoids building the python packages; --inexact preserves builds installed by make dev-py
-	uv sync --all-packages --only-dev --inexact
+	# --only-group avoids building the python packages; --inexact preserves builds installed by make dev-py
+	uv sync --all-packages --only-group dev --only-group grpc --inexact
 
 .PHONY: install-js
 install-js: ## Install JS package dependencies
@@ -83,11 +83,16 @@ test-js: build-js ## Test the JS package (builds the monty binary the workers ru
 build-wasm: install-js ## Build the WASI 0.2 worker component (requires the wasm32-wasip1 target)
 	cd crates/monty-js && npm run build:wasm && npm run build:ts
 
+WASM_GENERATED_SOURCES := \
+	crates/monty-js/ts/worker/component \
+	crates/monty-js/ts/worker/componentModules.ts \
+	crates/monty-js/ts/worker/loadModule.browser.ts
+
 .PHONY: check-wasm-types
-check-wasm-types: build-wasm ## Verify checked-in component declarations match the WIT interface
-	git diff --exit-code -- crates/monty-js/ts/worker/component
-	@untracked=$$(git ls-files --others --exclude-standard -- crates/monty-js/ts/worker/component); \
-		test -z "$$untracked" || { echo "Untracked generated component declarations:"; echo "$$untracked"; exit 1; }
+check-wasm-types: build-wasm ## Verify checked-in component declarations and asset loaders match Jco output
+	git diff --exit-code -- $(WASM_GENERATED_SOURCES)
+	@untracked=$$(git ls-files --others --exclude-standard -- $(WASM_GENERATED_SOURCES)); \
+		test -z "$$untracked" || { echo "Untracked generated component files:"; echo "$$untracked"; exit 1; }
 	@# the published `dist` has to type-check for a strict consumer, and the
 	@# build cannot see that because it compiles from `ts`
 	cd crates/monty-js && npm run check:dist-types
@@ -122,10 +127,10 @@ format-js: install-js ## Format JS code with prettier
 	cd crates/monty-js && npm run format
 
 # tracked markdown, minus the vendored typeshed, the `.macroscope/` config files that only
-# look like markdown, the AGENTS.md symlink (CLAUDE.md is formatted directly), and the crate
-# READMEs: rustdoc embeds those and clippy's `doc_overindented_list_items` rejects the
+# look like markdown, and the crate READMEs: rustdoc embeds those and clippy's
+# `doc_overindented_list_items` rejects the
 # four-space list continuations mdformat-mkdocs writes
-MD_FILES := $(shell git ls-files '*.md' ':!:crates/monty-typeshed/**' ':!:.macroscope/**' ':!:AGENTS.md' ':!:crates/*/README*.md')
+MD_FILES := $(shell git ls-files '*.md' ':!:crates/monty-typeshed/**' ':!:.macroscope/**' ':!:crates/*/README*.md')
 
 .PHONY: format-md
 format-md: ## Format markdown with mdformat (tables, mkdocs admonitions, frontmatter)
@@ -145,6 +150,23 @@ lint-rs:  ## Lint Rust code with clippy and import checks
 	cargo clippy --workspace --tests --all-features -- -D warnings
 	./scripts/check_imports.py
 
+REFCOUNT_NIGHTLY := nightly-2026-08-31
+
+.PHONY: refcount-nightly
+refcount-nightly:
+	@echo $(REFCOUNT_NIGHTLY)
+
+.PHONY: lint-refcounts
+lint-refcounts: ## Check Monty's reference-count ownership against MIR (requires nightly-2026-08-31)
+	@set -eu; \
+		mir_dir=$$(mktemp -d); \
+		trap 'rm -rf "$$mir_dir"' EXIT; \
+		mir="$$mir_dir/monty.mir"; \
+		probes="$$mir_dir/probes.mir"; \
+		rustc +$(REFCOUNT_NIGHTLY) --edition=2024 --crate-type=lib -Zinline-mir=yes --emit=mir="$$probes" crates/monty-refcount-lint/probes.rs; \
+		cargo +$(REFCOUNT_NIGHTLY) rustc -p monty --lib --features memory-model-checks -- -Zmir-include-spans=yes --emit=mir="$$mir"; \
+		cargo +$(REFCOUNT_NIGHTLY) run --quiet --release -p monty-refcount-lint -- "$$mir" --probes "$$probes"
+
 .PHONY: clippy-fix
 clippy-fix: ## Fix Rust code with clippy
 	cargo clippy --workspace --tests -p monty-bench --benches --all-features --fix --allow-dirty
@@ -160,15 +182,18 @@ check-proto: generate-proto ## Verify monty-proto's checked-in code matches the 
 
 .PHONY: generate-api-docs
 generate-api-docs: ## Generate the Rust API reference into docs/api/rust/ (gitignored) from rustdoc JSON
-	cargo run -p monty-apidoc
+	@rustdoc-markdown --toolchain > /dev/null || (echo 'Please install rustdoc-markdown and the nightly it needs:'; \
+		echo '  cargo install --locked --git https://github.com/pydantic/rustdoc-markdown'; \
+		echo '  rustup toolchain install "$$(rustdoc-markdown --toolchain)" --profile minimal'; exit 1)
+	rustdoc-markdown --config .rustdoc-markdown.toml
 
 .PHONY: lint-py
-lint-py: dev-py ## Lint Python code with ruff
+lint-py: dev-py-bindings ## Lint Python code with ruff
 	uv run ruff format --check
 	uv run ruff check
-	# basedpyright type-checks examples/, so it needs that group's packages installed
-	uv run --group examples basedpyright
-	# mypy-stubtest requires a build of the python package, hence dev-py
+	# Type-check examples without pulling in the worker through the metapackage.
+	uv sync --only-group examples --no-install-workspace --inexact
+	uv run --no-sync basedpyright
 	uv run -m mypy.stubtest pydantic_monty._monty --ignore-disjoint-bases
 
 .PHONY: lint
@@ -190,8 +215,30 @@ test-ref-count-return: ## Run rust tests with ref-count-return enabled
 	$(DATATEST_PYTHON) cargo run -p monty-datatest --features ref-count-return
 
 .PHONY: test-cases
-test-cases: ## Run tests cases only
+test-cases: ## Run Monty's test cases on both interpreters
 	$(DATATEST_PYTHON) cargo run -p monty-datatest
+
+.PHONY: test-cpython
+test-cpython: prepare-cpython-tests ## Type-check and run the enabled upstream CPython suites
+	# Avoid CPU contention with the type checker while Monty's wall-clock watchdog is active.
+	cargo --config profile.dev.package.monty.opt-level=1 run -p monty-datatest --features cpython-tests -- run_test_cases_monty_stdlib --nocapture
+	cargo --config profile.dev.package.monty.opt-level=1 run -p monty-datatest --features cpython-tests -- run_test_cases_cpython_stdlib --nocapture
+	cargo --config profile.dev.package.monty.opt-level=1 run -p monty-datatest --features cpython-tests -- run_type_check_stdlib --nocapture
+
+.PHONY: prepare-cpython-tests
+prepare-cpython-tests: ## Fetch the pinned CPython archive if needed and prepare the upstream test tree
+	uv run --no-project scripts/vendor_stdlib.py --prepare-tests
+
+PYDANTIC_SUITE := crates/monty-datatest/vendor/pydantic
+
+.PHONY: prepare-pydantic-tests
+prepare-pydantic-tests: ## Prepare the pinned Pydantic reference and patched Monty test trees
+	uv run --no-project scripts/vendor_pytest.py
+
+.PHONY: test-pydantic
+test-pydantic: prepare-pydantic-tests ## Run the enabled upstream Pydantic cases on Monty and stock pytest
+	PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --isolated --no-project --python 3.14 --with pytest==9.0.3 --with pydantic==2.14.4 --with dirty-equals==0.11 python -I -B $(PYDANTIC_SUITE)/run_reference.py
+	cargo run --locked -p monty-runtime -- --mount "$(CURDIR)/$(PYDANTIC_SUITE)/work/site::/suite::ro" --mount "$(CURDIR)/$(PYDANTIC_SUITE)/work/collection::/collection::ro" --cwd /suite --max-feed-duration 5 --max-memory 64MB $(PYDANTIC_SUITE)/run_monty.py
 
 .PHONY: miri
 miri: ## Run library inline tests under miri (particularly relevant for heap.rs)
@@ -254,13 +301,13 @@ testcov: ## Run Rust tests with coverage, print table, and generate HTML report
 	cargo llvm-cov --no-report -p monty -p monty-fs -p monty-types
 	$(DATATEST_PYTHON) cargo llvm-cov run --no-report -p monty-datatest
 	echo "coverage for `make test-memory-model-checks`"
-	cargo llvm-cov --no-report -p monty --features memory-model-checks
+	cargo llvm-cov --no-report -p monty --features memory-model-checks,test-hooks
 	$(DATATEST_PYTHON) cargo llvm-cov run --no-report -p monty-datatest --features memory-model-checks
 	echo "coverage for `make test-ref-count-return`"
 	cargo llvm-cov --no-report -p monty --features ref-count-return
 	$(DATATEST_PYTHON) cargo llvm-cov run --no-report -p monty-datatest --features ref-count-return
-	echo "coverage for `make test-type-checking`"
-	cargo llvm-cov --no-report -p monty-type-checking -p monty-typeshed
+	echo "coverage for the type checker and proc macros"
+	cargo llvm-cov --no-report -p monty-type-checking -p monty-typeshed -p monty-macros
 	echo "Generating reports:"
 	cargo llvm-cov report --ignore-filename-regex '(tests/|test_cases/|/tests\.rs$$)'
 	cargo llvm-cov report --html --ignore-filename-regex '(tests/|test_cases/|/tests\.rs$$)'
@@ -275,23 +322,55 @@ complete-tests: ## Fill in incomplete test expectations using CPython
 generate-unicode-type: ## Regenerate the str character-property tables from the current CPython
 	uv run scripts/gen_unicode_type.py
 
+.PHONY: vendor-stdlib
+vendor-stdlib: ## Download the CPython stdlib modules listed in crates/monty/stdlib/vendor.toml
+	uv run scripts/vendor_stdlib.py
+	$(MAKE) update-licenses
+
+.PHONY: check-stdlib
+check-stdlib: ## Verify the vendored CPython stdlib modules match the pinned CPython release
+	uv run scripts/vendor_stdlib.py --check
+
+.PHONY: check-stdlib-patches
+check-stdlib-patches: ## Fail if a vendored CPython module passes its test case without its patches
+	uv run scripts/vendor_stdlib.py --check-patches
+
+.PHONY: stdlib-candidates
+stdlib-candidates: ## Report which CPython stdlib modules Monty can load, the first blocker of each, and every syntax blocker
+	cargo build --release -p monty-runtime --bin monty
+	uv run scripts/stdlib_candidates.py
+
 .PHONY: check-unicode-type
 check-unicode-type: generate-unicode-type ## Verify the checked-in str character-property tables match the current CPython
 	git diff --exit-code crates/monty/src/types/unicode_type_data.rs
 
+.PHONY: generate-type-check-warm-up
+generate-type-check-warm-up: ## Regenerate the type checker's warm-up snippet from the vendored builtins stub
+	uv run scripts/gen_type_check_warm_up.py
+
+.PHONY: check-type-check-warm-up
+check-type-check-warm-up: generate-type-check-warm-up ## Verify the checked-in type checker warm-up snippet matches the vendored stubs
+	git diff --exit-code crates/monty-type-checking/src/warm_up.py
+
 .PHONY: update-typeshed
-update-typeshed: ## Update vendored typeshed from upstream
-	uv run crates/monty-typeshed/update.py
-	uv run ruff format
-	uv run ruff check --fix --fix-only --silent
+update-typeshed: ## Update vendored typeshed from the pinned upstream commit and patches
+	uv run scripts/vendor_typeshed.py
+	uv run scripts/gen_type_check_warm_up.py
+	$(MAKE) update-licenses
 
 .PHONY: check-typeshed
-check-typeshed: ## Check vendored typeshed stubs are in sync with upstream
-	uv run crates/monty-typeshed/check.py
+check-typeshed: ## Verify vendored typeshed matches the pinned commit and patches
+	uv run scripts/vendor_typeshed.py --check
+
+.PHONY: update-licenses
+update-licenses: ## Regenerate the crate and worker licence files from their sources
+	uv run scripts/check_licenses.py --write
 
 .PHONY: check-publish
 check-publish: ## Package and verify-build every publishable crate as `cargo publish` would, without uploading
+	uv run scripts/check_licenses.py
 	cargo publish --workspace --dry-run
+	uv run scripts/check_licenses.py --crates "$(or $(CARGO_TARGET_DIR),target)/package/tmp-crate"
 
 .PHONY: bench
 bench: ## Run benchmarks

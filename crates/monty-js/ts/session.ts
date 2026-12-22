@@ -16,6 +16,7 @@ import { isAsyncFunction } from './asyncFunction.js'
 import {
   bindPrintCallback,
   bindStreamedCallCallback,
+  captureTraceparent,
   getCallbackContext,
   runWithCallbackContext,
 } from './callbackContext.js'
@@ -265,6 +266,7 @@ export class MontySession {
         asyncFunctions: asyncFunctionNames(options.externalLookup),
         // the native checkout keeps it for this feed's later turns and drops it with the session
         onStreamedCall,
+        traceparent: captureTraceparent(),
       },
       onPrint,
     )) as NativeTurn
@@ -342,6 +344,7 @@ export class MontySession {
         cwd: options.cwd,
         skipTypeCheck: options.skipTypeCheck ?? false,
         // no `asyncFunctions`: every call suspends, so each reaches a snapshot
+        traceparent: captureTraceparent(),
       },
       driver.onPrint,
     )) as NativeTurn
@@ -367,9 +370,12 @@ export class MontySession {
   async loadSession(state: Uint8Array): Promise<void> {
     this.claimFresh()
     const printTarget = new PrintTarget(undefined)
-    const turn = (await this.native.restore(bytesForNative(state), [], printTarget.write.bind(printTarget))) as
-      | NativeTurn
-      | LoadedTurn
+    const turn = (await this.native.restore(
+      bytesForNative(state),
+      [],
+      printTarget.write.bind(printTarget),
+      captureTraceparent(),
+    )) as NativeTurn | LoadedTurn
     switch (turn.kind) {
       case 'loaded':
         return
@@ -405,9 +411,12 @@ export class MontySession {
   async loadSnapshot(state: Uint8Array, options: LoadSnapshotOptions = {}): Promise<Snapshot> {
     this.claimFresh()
     const driver = this.newDriver(options)
-    const turn = (await this.native.restore(bytesForNative(state), mountsToNative(options.mount), driver.onPrint)) as
-      | NativeTurn
-      | LoadedTurn
+    const turn = (await this.native.restore(
+      bytesForNative(state),
+      mountsToNative(options.mount),
+      driver.onPrint,
+      captureTraceparent(),
+    )) as NativeTurn | LoadedTurn
     if (turn.kind === 'loaded') {
       throw await this.failedLoad(new Error('this dump is an idle session — use loadSession() to restore it'))
     }
@@ -487,8 +496,7 @@ export class MontySession {
     this.driven = true
     const printTarget = new PrintTarget(undefined)
     const turn = (await this.native.installDependencies(requirements, printTarget.write.bind(printTarget))) as
-      | NativeTurn
-      | OkTurn
+      NativeTurn | OkTurn
     switch (turn.kind) {
       case 'ok':
         return
@@ -832,8 +840,13 @@ class TurnAnswerer {
    * mounts. A call with no search path, from a worker predating file imports,
    * gets not-found.
    */
-  private async answerImportFile(name: string, searchPath: unknown, onPrint: PrintCallback): Promise<object> {
-    for (const path of importCandidates(name, searchPath)) {
+  private async answerImportFile(
+    name: string,
+    searchPath: unknown,
+    onPrint: PrintCallback,
+    stubs = false,
+  ): Promise<object> {
+    for (const path of importCandidates(name, searchPath, stubs)) {
       const read = await this.readImportCandidate(path, onPrint)
       switch (read.kind) {
         case 'moduleText':
@@ -891,6 +904,9 @@ class TurnAnswerer {
   private async answerImportStubs(call: OsCallTurn, onPrint: PrintCallback): Promise<object> {
     const [args] = restoreCallArgs(call, this.instances)
     const names = args[0]
+    if (typeof names === 'string') {
+      return this.answerImportFile(names, args[1], onPrint, true)
+    }
     if (!Array.isArray(names) || !names.every((name) => typeof name === 'string')) {
       return this.native.resumeNotFound(onPrint)
     }
@@ -1365,8 +1381,9 @@ class SingleUse {
 
   /**
    * Returns the suspension's OTel context without activating it or resuming execution.
-   * Preserves context entries captured at `feedStart` / `loadSnapshot`; without Monty tracing,
-   * returns that captured context unchanged. Access after resume throws; previously returned
+   * Preserves context entries captured at `feedStart` / `loadSnapshot`. Without Monty tracing, its
+   * span is the one a remote server named for the suspension, else the captured context is returned
+   * unchanged. Access after resume throws; previously returned
    * contexts remain usable but do not keep the suspension span open.
    */
   traceContext(): Context {
@@ -1836,7 +1853,7 @@ const MISSING_FILE_ERRORS = new Set(['FileNotFoundError', 'NotADirectoryError', 
  * paths are built one at a time, so a long name times many directories never
  * sits in memory, and kept as sent, so mounts check them before collapsing `..`.
  */
-function* importCandidates(name: string, searchPath: unknown): Generator<string> {
+function* importCandidates(name: string, searchPath: unknown, stubs: boolean): Generator<string> {
   if (!Array.isArray(searchPath) || !name.split('.').every((part) => IDENTIFIER.test(part))) {
     return
   }
@@ -1849,7 +1866,9 @@ function* importCandidates(name: string, searchPath: unknown): Generator<string>
     if (typeof dir === 'string' && dir.startsWith('/') && !dir.includes('\0')) {
       searched++
       const base = dir.endsWith('/') ? dir.slice(0, -1) : dir
+      if (stubs) yield `${base}/${leaf}/__init__.pyi`
       yield `${base}/${leaf}/__init__.py`
+      if (stubs) yield `${base}/${leaf}.pyi`
       yield `${base}/${leaf}.py`
     }
   }
@@ -1940,7 +1959,7 @@ async function dumpSession(
   onPrint: PrintCallback,
   poison: (err: Error) => Error,
 ): Promise<Buffer> {
-  const turn = (await native.dump(onPrint)) as NativeTurn | DumpedTurn
+  const turn = (await native.dump(onPrint, captureTraceparent())) as NativeTurn | DumpedTurn
   switch (turn.kind) {
     case 'dumped':
       return bufferFrom(turn.state)

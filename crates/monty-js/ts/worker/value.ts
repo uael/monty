@@ -20,6 +20,15 @@ export const TUPLE_MARKER = '__tuple__'
 /** Memo entry for a container whose children are still being pushed. */
 const IN_PROGRESS = -1
 
+/** Insert time every arena may spend on `Map` and `Set` keys, whatever its size. */
+const INSERT_TIME_FLOOR_MS = 250
+/** Insert time each `Map` or `Set` key adds to its arena's allowance. */
+const INSERT_TIME_PER_KEY_MS = 0.001
+/** Keys inserted between clock reads, so timing stays cheap next to the inserts. */
+const INSERT_CHECK_INTERVAL = 256
+/** The error message for a value whose keys exceed the insert budget, matching the napi decoder. */
+const INSERT_BUDGET_EXCEEDED = 'dict and set keys took too long to insert on the host, likely from hash collisions'
+
 /** Encodes one value as its own arena: the single-value form of [`ArenaEncoder`]. */
 export function encodeValue(value: unknown): { root: number; nodes: ValueNode[] } {
   const encoder = new ArenaEncoder()
@@ -214,6 +223,10 @@ export class ArenaEncoder {
         return this.enterClassInstance(object)
       case 'Module':
         return this.enterModule(object)
+      case 'StatResult':
+        return this.encodeStatResult(object)
+      case 'NamedTuple':
+        return this.enterNamedTuple(object)
       case 'FileHandle':
         return this.leaf(fileHandleNode(object))
       case 'Type':
@@ -292,6 +305,111 @@ export class ArenaEncoder {
     return this.enter(object, { kind: 'module', name: object.name, id }, children)
   }
 
+  /** Encodes a host `StatResult` marker, keeping timestamps as Python floats. */
+  private encodeStatResult(object: Record<string, unknown>): number {
+    const items = Uint32Array.from([
+      this.pushStatInt(object.st_mode, 'st_mode', true),
+      this.pushStatInt(object.st_ino, 'st_ino', false),
+      this.pushStatInt(object.st_dev, 'st_dev', false),
+      this.pushStatInt(object.st_nlink, 'st_nlink', true),
+      this.pushStatInt(object.st_uid, 'st_uid', false),
+      this.pushStatInt(object.st_gid, 'st_gid', false),
+      this.pushStatInt(object.st_size, 'st_size', true),
+      this.pushStatFloat(object.st_atime, 'st_atime'),
+      this.pushStatFloat(object.st_mtime, 'st_mtime'),
+      this.pushStatFloat(object.st_ctime, 'st_ctime'),
+    ])
+    return this.leaf({
+      tag: 'named-tuple',
+      val: {
+        typeName: 'StatResult',
+        fieldNames: [
+          'st_mode',
+          'st_ino',
+          'st_dev',
+          'st_nlink',
+          'st_uid',
+          'st_gid',
+          'st_size',
+          'st_atime',
+          'st_mtime',
+          'st_ctime',
+        ],
+        items,
+      },
+    })
+  }
+
+  private pushStatInt(value: unknown, field: string, nonNegative: boolean): number {
+    if (typeof value === 'bigint') {
+      if (nonNegative && value < 0n) {
+        throw new TypeError(`StatResult ${field} must be non-negative`)
+      }
+      return this.leaf(
+        value >= I64_MIN && value <= I64_MAX
+          ? { tag: 'integer', val: value }
+          : { tag: 'bigint', val: value.toString() },
+      )
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+      throw new TypeError(`StatResult ${field} must be a safe integer or bigint`)
+    }
+    if (nonNegative && value < 0) {
+      throw new TypeError(`StatResult ${field} must be non-negative`)
+    }
+    return this.leaf({ tag: 'integer', val: BigInt(value) })
+  }
+
+  private pushStatFloat(value: unknown, field: string): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new TypeError(`StatResult ${field} must be a finite number`)
+    }
+    return this.leaf({ tag: 'float', val: value })
+  }
+
+  /** Validates a host `NamedTuple` marker (`typeName`, `fieldNames`, `values`)
+   *  and opens its frame over the positional values. */
+  private enterNamedTuple(object: Record<string, unknown>): number | Frame {
+    if (typeof object.typeName !== 'string') {
+      throw new TypeError('NamedTuple typeName must be a string')
+    }
+    if (object.typeName.length === 0) {
+      throw new TypeError('NamedTuple typeName must be a non-empty string')
+    }
+    if (!Array.isArray(object.fieldNames)) {
+      throw new TypeError('NamedTuple fieldNames must be an array of strings')
+    }
+    const fieldNames: string[] = []
+    const seenFields = new Set<string>()
+    for (let i = 0; i < object.fieldNames.length; i++) {
+      const name = object.fieldNames[i]
+      if (typeof name !== 'string') {
+        throw new TypeError('NamedTuple fieldNames must be an array of strings')
+      }
+      if (name.length === 0) {
+        throw new TypeError('NamedTuple fieldNames entries must be non-empty strings')
+      }
+      if (seenFields.has(name)) {
+        throw new TypeError('NamedTuple fieldNames must not contain duplicate field names')
+      }
+      seenFields.add(name)
+      fieldNames.push(name)
+    }
+    if (!Array.isArray(object.values)) {
+      throw new TypeError('NamedTuple values must be an array')
+    }
+    const rawValues = object.values
+    const valuesLength = rawValues.length
+    if (fieldNames.length !== valuesLength) {
+      throw new TypeError('NamedTuple fieldNames and values must have the same length')
+    }
+    return this.enter(
+      object,
+      { kind: 'named-tuple', typeName: object.typeName, fieldNames },
+      Array.from({ length: valuesLength }, (_, index) => asChild(rawValues[index])),
+    )
+  }
+
   /**
    * Opens a frame for a class node, or reuses one: the same `classType`
    * object gives the same node, and an attr-less class has one node per id
@@ -359,6 +477,12 @@ export class ArenaEncoder {
       case 'module':
         node = { tag: 'module', val: { name: pending.name, id: pending.id, attrs: indexPairs(ids) } }
         break
+      case 'named-tuple':
+        node = {
+          tag: 'named-tuple',
+          val: { typeName: pending.typeName, fieldNames: pending.fieldNames, items: Uint32Array.from(ids) },
+        }
+        break
     }
     const index = this.leaf(node)
     this.memo.set(frame.key, index)
@@ -389,6 +513,8 @@ type Pending =
   | { kind: 'class-instance'; instanceId: string }
   /** Children alternate attr name, value. */
   | { kind: 'module'; name: string; id: string }
+  /** Children are the positional field values, in `fieldNames` order. */
+  | { kind: 'named-tuple'; typeName: string; fieldNames: string[] }
 
 /** A container mid-encoding: its children are pushed one at a time on the
  *  explicit stack, then the node is built from their indexes. */
@@ -483,6 +609,7 @@ function fileHandleNode(object: Record<string, unknown>): ValueNode {
  */
 export function decodeArena(arena: Arena): (index: number) => unknown {
   const built: unknown[] = []
+  const budget = new InsertBudget()
   const child = (index: number, holder: number): unknown => {
     if (!(index < holder) || !Number.isInteger(index) || index < 0) {
       throw new Error(`component value node index ${index} is not lower than its holder ${holder}`)
@@ -490,7 +617,7 @@ export function decodeArena(arena: Arena): (index: number) => unknown {
     return built[index]
   }
   for (const [holder, node] of arena.nodes.entries()) {
-    built.push(decodeNode(node, holder, child))
+    built.push(decodeNode(node, holder, child, budget))
   }
   return (index) => {
     if (index >= built.length) {
@@ -501,7 +628,12 @@ export function decodeArena(arena: Arena): (index: number) => unknown {
 }
 
 /** Converts one node, resolving its children (already built) through `child`. */
-function decodeNode(node: ValueNode, holder: number, child: (index: number, holder: number) => unknown): unknown {
+function decodeNode(
+  node: ValueNode,
+  holder: number,
+  child: (index: number, holder: number) => unknown,
+  budget: InsertBudget,
+): unknown {
   const items = (indexes: Uint32Array): unknown[] => [...indexes].map((index) => child(index, holder))
   const pair = ({ key, value }: NodePair): [unknown, unknown] => [child(key, holder), child(value, holder)]
   switch (node.tag) {
@@ -527,11 +659,17 @@ function decodeNode(node: ValueNode, holder: number, child: (index: number, hold
       return asTuple(items(node.val))
     case 'named-tuple':
       return asTuple(items(node.val.items))
-    case 'dict':
-      return new Map(node.val.map(pair))
+    case 'dict': {
+      const map = new Map<unknown, unknown>()
+      budget.insertAll(node.val.map(pair), ([key, value]) => map.set(key, value))
+      return map
+    }
     case 'set':
-    case 'frozen-set':
-      return new Set(items(node.val))
+    case 'frozen-set': {
+      const set = new Set<unknown>()
+      budget.insertAll(items(node.val), (item) => set.add(item))
+      return set
+    }
     case 'date':
       return { [TYPE_MARKER]: 'Date', ...node.val }
     case 'datetime':
@@ -595,6 +733,44 @@ function decodeNode(node: ValueNode, holder: number, child: (index: number, hold
         id: node.val.id,
         attrs: attrPairs(node.val.attrs, pair),
       }
+  }
+}
+
+/**
+ * Bounds the time one arena spends inserting `Map` and `Set` keys, like
+ * `InsertBudget` in `convert.rs`: engines hash numbers and BigInts without a
+ * secret seed, so the sandbox can pick keys sharing one bucket and make each
+ * insert walk every earlier key. Engines expose no hashes, so this bounds time.
+ */
+class InsertBudget {
+  /** Insert time charged so far, in milliseconds. */
+  private spent = 0
+  /** Keys inserted so far, each widening the allowance. */
+  private keys = 0
+
+  /** Runs `insert` on each item, reading the clock once per `INSERT_CHECK_INTERVAL` inserts. */
+  insertAll<T>(items: Iterable<T>, insert: (item: T) => void): void {
+    let start = performance.now()
+    let pending = 0
+    for (const item of items) {
+      insert(item)
+      pending += 1
+      if (pending === INSERT_CHECK_INTERVAL) {
+        this.charge(performance.now() - start, pending)
+        start = performance.now()
+        pending = 0
+      }
+    }
+    this.charge(performance.now() - start, pending)
+  }
+
+  /** Charges `elapsed` ms for `keys` inserts, throwing once the arena exceeds its allowance. */
+  private charge(elapsed: number, keys: number): void {
+    this.spent += elapsed
+    this.keys += keys
+    if (this.spent > INSERT_TIME_FLOOR_MS + this.keys * INSERT_TIME_PER_KEY_MS) {
+      throw new Error(INSERT_BUDGET_EXCEEDED)
+    }
   }
 }
 

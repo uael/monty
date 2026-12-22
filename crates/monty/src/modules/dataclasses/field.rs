@@ -13,8 +13,8 @@ use crate::{
     hash::{HashValue, identity_hash},
     heap::{ContainsHeap, DropGuard, DropWithContext, Heap, HeapData, HeapId, HeapItem, HeapObjectRead},
     intern::{StaticStrings, StringId},
-    types::{LazyHeapSet, PyTrait, Type, str::allocate_string},
-    value::{EitherStr, Marker, Value},
+    types::{LazyHeapSet, PyTrait, Type, TypeRef, str::PyStr},
+    value::{Marker, Value},
 };
 
 /// One entry of a class's `__dataclass_fields__`: CPython's `dataclasses.Field`.
@@ -180,10 +180,10 @@ pub(super) fn field(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     // would hit them.
     let [init, repr, hash, compare, metadata, kw_only, doc] = flags;
     let unimplemented = [
-        ("init", !init.py_bool(vm)?),
-        ("repr", !repr.py_bool(vm)?),
+        ("init", !init.py_bool_sync(vm)?),
+        ("repr", !repr.py_bool_sync(vm)?),
         ("hash", !matches!(hash, Value::None)),
-        ("compare", !compare.py_bool(vm)?),
+        ("compare", !compare.py_bool_sync(vm)?),
         ("metadata", !matches!(metadata, Value::None)),
         ("kw_only", !is_missing(kw_only)),
         ("doc", !matches!(doc, Value::None)),
@@ -195,7 +195,7 @@ pub(super) fn field(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     }
     let ((spec, flags), vm) = guard.into_parts();
     flags.drop_with(vm);
-    Ok(vm.heap.allocate_as(spec).into_value())
+    Ok(Value::allocate(spec, vm.heap))
 }
 
 /// Whether an argument was left at the `MISSING` sentinel `field()` defaults to.
@@ -261,18 +261,8 @@ fn missing() -> Value {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, DataclassField> {
-    fn py_type(&self, _vm: &VM<'h>) -> Type {
-        Type::DataclassField
-    }
-
-    fn py_len(&self, _vm: &VM<'h>) -> Option<usize> {
-        None
-    }
-
-    fn py_eq_impl(&self, _other: &Value, _vm: &mut VM<'h>) -> RunResult<Option<bool>> {
-        // `Field` defines no `__eq__`, so it compares by identity, which
-        // `Value::py_eq_impl` resolves before ever reaching here.
-        Ok(None)
+    fn py_type(&self, _vm: &VM<'h>) -> TypeRef {
+        Type::DataclassField.into()
     }
 
     fn py_hash(&self, _vm: &mut VM<'h>) -> RunResult<Option<HashValue>> {
@@ -323,19 +313,20 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, DataclassField> {
         }
         let field_type = if adopted { "_FIELD" } else { "None" };
         Ok(write!(f, ",doc=None,_field_type={field_type})")?)
+        // drop-lint: ignore 2 drop std::option::Option<value::Value> — TODO: triage refcount finding.
     }
 
     /// Everything but `name`/`type`/`default`/`default_factory` is a constant,
     /// because the arguments that would vary them are refused by `field()`, so
     /// every field Monty builds carries CPython's defaults.
-    fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
-        let attr_str = attr.as_str(vm.interns);
+    fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
+        let attr_str = attr.as_str(vm);
         let value = match attr_str {
             // `None` until a decorator adopts the field, as in CPython.
             "name" => match self.get(vm.heap).name {
                 Some(name) => {
                     let name = vm.interns.get_str(name).to_owned();
-                    allocate_string(name, vm.heap)
+                    Value::from_str(name, vm.heap)
                 }
                 None => Value::None,
             },

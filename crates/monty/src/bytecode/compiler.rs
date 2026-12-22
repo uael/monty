@@ -16,19 +16,23 @@ use super::{
     RESERVED_MODULE_DUNDERS,
     builder::{CodeBuilder, JumpLabel, JumpTarget, Offset},
     code::{Code, HandlerKind},
-    op::{FORMAT_VALUE_HAS_SPEC, FORMAT_VALUE_STATIC_SPEC, NAME_CALLABLE, NAME_GLOBAL_ONLY, Opcode, assert_flags},
+    op::{
+        ASSERT_CHECKED, FORMAT_VALUE_HAS_SPEC, FORMAT_VALUE_STATIC_SPEC, IMPORT_STAR_BIND, IMPORT_STAR_LOAD,
+        IMPORT_STAR_NAMES, NAME_CALLABLE, NAME_GLOBAL_ONLY, NAME_REQUIRE_BINDING, Opcode, YIELD_FROM, YIELD_VALUE,
+        assert_flags,
+    },
 };
 use crate::{
-    args::{ArgExprs, CallArg, CallKwarg, Kwarg},
+    args::{ArgExprs, CallArg, CallKwarg, Kwarg, Signature},
     builtins::{Builtins, BuiltinsFunctions},
     exception_private::{ExcType, ExceptionRaise, RunError, SimpleException},
     expressions::{
-        AssignTarget, Callable, CaptureSource, CmpOperator, Comprehension, DeleteTarget, DictItem, Expr, ExprLoc,
-        Identifier, ImportName, Literal, NameScope, Node, Operator, PreparedFunctionDef, PreparedNode, SequenceItem,
-        Submodule, UnpackTarget,
+        AssignTarget, Callable, CaptureSource, CmpOperator, Comprehension, DictItem, Expr, ExprLoc, Identifier,
+        ImportName, Literal, NameScope, Node, Operator, PreparedFunctionDef, PreparedGeneratorExpression, PreparedNode,
+        SequenceItem, Submodule, UnpackTarget,
     },
     fstring::{ConversionFlag, FStringPart, FormatSpec},
-    function::Function,
+    function::{Function, LazyImportSpec},
     intern::{CompileInterns, FunctionId, StaticStrings, StringId},
     name_map::NameMap,
     namespace::NamespaceId,
@@ -37,8 +41,25 @@ use crate::{
     source_map::{SourceMap, StackFrameExt},
     tstring::ParsedTemplate,
     types::Type,
-    value::{EitherStr, Value},
+    value::Value,
 };
+
+/// The stack result requested from a short-circuiting expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExprResult {
+    Value,
+    Truth,
+    ValueAndTruth,
+    /// In a value-producing `and`/`or`, fuse nested boolean operators only.
+    ShortCircuitValueAndTruth,
+}
+
+impl ExprResult {
+    /// Whether to keep the original operand below the computed truth value.
+    fn retains_operand(self) -> bool {
+        matches!(self, Self::ValueAndTruth | Self::ShortCircuitValueAndTruth)
+    }
+}
 
 /// Maximum number of arguments allowed in a function call.
 ///
@@ -159,7 +180,12 @@ fn target_position(target: &UnpackTarget) -> CodeRange {
 /// Whether an expression can resume a pushed/suspended call at its end offset.
 fn return_expr_needs_padding(expr: &ExprLoc) -> bool {
     match &expr.expr {
-        Expr::Call { .. } | Expr::AttrCall { .. } | Expr::IndirectCall { .. } | Expr::Await(_) => true,
+        Expr::Call { .. }
+        | Expr::AttrCall { .. }
+        | Expr::IndirectCall { .. }
+        | Expr::Await(_)
+        | Expr::Yield(_)
+        | Expr::YieldFrom(_) => true,
         Expr::IfElse { orelse, .. } => return_expr_needs_padding(orelse),
         Expr::Op {
             op: Operator::And | Operator::Or,
@@ -198,6 +224,25 @@ fn collection_too_large(count: usize, position: CodeRange) -> CompileError {
     )
 }
 
+/// Checks that an index in the interner's function table fits the `u16` bytecode operand.
+/// Nested definitions and frozen functions created at runtime share that table.
+pub(super) fn check_function_count_u16(func_id: usize, position: CodeRange) -> Result<u16, CompileError> {
+    u16::try_from(func_id).map_err(|_| too_many_functions(func_id, position))
+}
+
+#[cold]
+#[inline(never)]
+fn too_many_functions(func_id: usize, position: CodeRange) -> CompileError {
+    CompileError::new(
+        format!(
+            "module defines too many functions/lambdas ({}); maximum is {}",
+            func_id + 1,
+            u16::MAX
+        ),
+        position,
+    )
+}
+
 /// Converts a call-related count (positional args, keyword args, defaults,
 /// closure cells) into the `u8` operand used by the corresponding opcodes.
 /// `kind` (e.g. "default parameter values") is interpolated into the error
@@ -220,7 +265,7 @@ fn too_many_call_args(count: usize, kind: &'static str, position: CodeRange) -> 
 ///
 /// Functions are compiled recursively through [`CompileInterns`].
 /// Each function's body is compiled before registering it, so nested functions
-/// receive lower IDs. Each body indexes the IDs it makes in its own function table.
+/// receive lower IDs. Those IDs become MakeFunction/MakeClosure operands.
 pub struct Compiler<'a, 'i> {
     /// Current code being built.
     pub(super) code: CodeBuilder,
@@ -244,6 +289,9 @@ pub struct Compiler<'a, 'i> {
     /// opcodes that index into the stack.
     is_module_scope: bool,
 
+    /// Whether unbound local deletion raises `NameError` (class namespace semantics).
+    is_class_scope: bool,
+
     /// Number of stack-resident locals in the running frame for this code object.
     ///
     /// - Function scope: equals the function's `namespace_size` (params + cells +
@@ -261,9 +309,24 @@ pub struct Compiler<'a, 'i> {
 
     /// Settings for this scope and its nested compilers.
     flags: ScopeFlags,
+
+    /// Whether this body awaits, which makes a snippet compiled with
+    /// `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` a coroutine, as CPython's `CO_COROUTINE`.
+    awaits: bool,
 }
 
-/// Compiler settings inherited by nested scopes, with await restrictions reset for functions.
+/// Scope-level permission for `await` expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwaitScope {
+    /// `await` is permitted (in an `async def` body or top-level script).
+    Allowed,
+    /// In a synchronous function (`def`, `lambda`): raises "'await' outside async function".
+    OutsideAsyncFunction,
+    /// In a non-script snippet (`eval()`, `exec()`) or class body: raises "'await' outside function".
+    OutsideFunction,
+}
+
+/// Compiler settings inherited by nested scopes, with await restrictions updated for functions.
 #[derive(Debug, Clone, Copy)]
 struct ScopeFlags {
     /// Whether to compile pytest-style assert failure annotations.
@@ -272,26 +335,12 @@ struct ScopeFlags {
     /// `NAME_GLOBAL_ONLY`) because the running frame's globals are an explicit
     /// `exec()` / `eval()` dict.
     globals_by_name: bool,
-    /// Why `await` cannot appear in the body being compiled, or `None` where it
-    /// can, with CPython's message: at the top level of a snippet that does not
-    /// allow it and in any class body, `await` is outside a function, and in a
-    /// `def` or a `lambda` it is outside an async function.
-    await_refusal: Option<&'static str>,
-    /// Why `yield` cannot appear in the body being compiled, or `None` where it
-    /// can. A message rather than a flag because the reasons differ: outside a
-    /// function it is CPython's own syntax error, while in an `async def` it is
-    /// a body Monty does not compile yet.
-    yield_refusal: Option<&'static str>,
+    /// Controls whether and how `await` expressions are rejected.
+    await_scope: AwaitScope,
     /// Whether the compile unit runs under `from __future__ import annotations`,
     /// stamped on every `Code` it produces.
     future_annotations: bool,
 }
-
-/// CPython's message for a `yield` that is not inside a function.
-const YIELD_OUTSIDE_FUNCTION: &str = "'yield' outside function";
-
-/// CPython's message for an `await` that is not inside a function.
-const AWAIT_OUTSIDE_FUNCTION: &str = "'await' outside function";
 
 /// Jump targets needed to compile `break` and `continue`.
 struct LoopInfo {
@@ -482,6 +531,10 @@ impl<'a> FBlock<'a> {
 enum SimItem<'a> {
     /// A finalized target awaiting its absolute stack offset.
     Leaf(u16),
+    /// An `object.attr` target, stored from its stack offset once the names before it are bound.
+    Attr(&'a ExprLoc, StringId, CodeRange),
+    /// A `container[index]` target, stored like [`SimItem::Attr`].
+    Subscript(&'a ExprLoc, &'a ExprLoc, CodeRange),
     /// A value awaiting its next unpack or lift operation.
     Pending(&'a UnpackTarget),
 }
@@ -510,9 +563,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
             fblocks: Vec::new(),
             finally_copies: 0,
             is_module_scope,
+            is_class_scope: false,
             frame_locals,
             comp_slots: Vec::new(),
             flags,
+            awaits: false,
         }
     }
 
@@ -525,11 +580,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
         options: CompileOptions,
         future_annotations: bool,
     ) -> Result<Code, CompileError> {
-        Self::compile_module_inner(nodes, interns, globals, options, None, false, future_annotations)
+        Self::compile_module_inner(nodes, interns, globals, options, None, future_annotations).map(|(code, _)| code)
     }
 
-    /// Compiles a prepared `eval()` / `exec()` snippet, rejecting top-level await.
-    /// `globals_by_name` selects name lookups for an explicit globals dict.
+    /// Compiles a prepared `eval()` / `exec()` snippet, and tells whether its body awaits.
+    /// `globals_by_name` selects name lookups for an explicit globals dict, and a top-level
+    /// await is a `SyntaxError` unless `top_level_await`.
     /// The caller must discard the private intern overlay on failure.
     pub(crate) fn compile_snippet(
         nodes: &[PreparedNode],
@@ -537,41 +593,41 @@ impl<'a, 'i> Compiler<'a, 'i> {
         globals: &NameMap,
         options: CompileOptions,
         globals_by_name: bool,
-        top_level_await: bool,
         future_annotations: bool,
-    ) -> Result<Code, CompileError> {
+        top_level_await: bool,
+    ) -> Result<(Code, bool), CompileError> {
         Self::compile_module_inner(
             nodes,
             interns,
             globals,
             options,
-            Some(globals_by_name),
-            top_level_await,
+            Some((globals_by_name, top_level_await)),
             future_annotations,
         )
     }
 
-    /// Shared module compiler; `snippet` is `Some(globals_by_name)` for
-    /// eval/exec, and `top_level_await` is what
-    /// `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` lets one of those do.
+    /// Shared module compiler; `snippet` is `Some((globals_by_name, top_level_await))` for
+    /// eval/exec. Also tells whether the body awaits.
     fn compile_module_inner(
         nodes: &[PreparedNode],
         interns: &mut CompileInterns<'_>,
         globals: &NameMap,
         options: CompileOptions,
-        snippet: Option<bool>,
-        top_level_await: bool,
+        snippet: Option<(bool, bool)>,
         future_annotations: bool,
-    ) -> Result<Code, CompileError> {
+    ) -> Result<(Code, bool), CompileError> {
         check_namespace_size_u16(globals.len(), "module")?;
         // Module frames have `locals_count = 0` at runtime (globals live in
         // `self.globals`), so comp-var offsets are emitted as plain operand-
         // stack indices.
+        let await_scope = match snippet {
+            Some((_, false)) => AwaitScope::OutsideFunction,
+            Some((_, true)) | None => AwaitScope::Allowed,
+        };
         let flags = ScopeFlags {
             assert_message_annotations: options.assert_message_annotations.enabled(),
-            globals_by_name: snippet.unwrap_or(false),
-            await_refusal: (snippet.is_some() && !top_level_await).then_some(AWAIT_OUTSIDE_FUNCTION),
-            yield_refusal: Some(YIELD_OUTSIDE_FUNCTION),
+            globals_by_name: snippet.is_some_and(|(by_name, _)| by_name),
+            await_scope,
             future_annotations,
         };
         let mut compiler = Compiler::new(interns, true, 0, flags);
@@ -585,7 +641,9 @@ impl<'a, 'i> Compiler<'a, 'i> {
         compiler.code.emit(Opcode::LoadNone)?;
         compiler.code.emit(Opcode::ReturnValue)?;
 
-        Ok(compiler.finish())
+        let awaits = compiler.awaits;
+        Ok((compiler.finish(), awaits))
+        // drop-lint: ignore drop bytecode::compiler::Compiler<'_, '_> — TODO: triage refcount finding.
     }
 
     /// Builds the compiled `Code`, stamped with the unit's `__future__` state.
@@ -607,15 +665,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
         // Function frames have `locals_count = num_locals` at runtime, so
         // comp-var load/store opcodes use `num_locals + offset` to skip past
         // the locals region into the operand-stack region.
-        let flags = ScopeFlags {
-            await_refusal: (!func_def.is_async).then_some("'await' outside async function"),
-            // An `async def` that yields is an async generator, which needs the
-            // `__aiter__` / `__anext__` protocol rather than this one.
-            yield_refusal: func_def
-                .is_async
-                .then_some("'yield' inside an async function is not supported"),
-            ..flags
+        let await_scope = if func_def.is_async {
+            AwaitScope::Allowed
+        } else {
+            AwaitScope::OutsideAsyncFunction
         };
+        let flags = ScopeFlags { await_scope, ..flags };
         let mut compiler = Compiler::new(interns, false, num_locals, flags);
         // Parameters, and the cells captured parameters live in, are named up
         // front: a body that never mentions one still reports it from `locals()`.
@@ -637,6 +692,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         compiler.code.emit(Opcode::ReturnValue)?;
 
         Ok(compiler.finish())
+        // drop-lint: ignore drop bytecode::compiler::Compiler<'_, '_> — TODO: triage refcount finding.
     }
 
     /// Compiles statements, retaining `finally` bodies for inline cleanup.
@@ -663,6 +719,21 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_expr(expr)?;
                 self.code.emit(Opcode::Pop)?; // Discard result
             }
+            Node::TypeAlias { name, value } => {
+                // The value stays unevaluated inside the alias: PEP 695 defers it
+                // to the first `__value__` read, which is what lets an alias name
+                // itself.
+                self.emit_make_function(value, "type alias value")?;
+                let name_idx = self.code.name(name.name_id, name.position)?;
+                self.code.set_location(name.position, None);
+                self.code.emit_u16(Opcode::MakeTypeAlias, name_idx)?;
+                self.compile_store(name)?;
+            }
+            Node::Delete(targets) => {
+                for target in targets {
+                    self.compile_delete_target(target)?;
+                }
+            }
             Node::Return(expr) => {
                 self.compile_return(expr.as_ref())?;
             }
@@ -678,28 +749,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_expr(object)?;
                 self.emit_unpack_store(targets, *targets_position)?;
             }
-            Node::Delete(targets) => {
-                for target in targets {
-                    self.compile_delete_target(target)?;
-                }
-            }
-            Node::TypeAlias { name, value } => {
-                // The value stays unevaluated inside the alias: PEP 695 defers it
-                // to the first `__value__` read, which is what lets an alias name
-                // itself.
-                self.emit_make_function(value, "type alias value")?;
-                let name_idx = self.code.name(name.name_id, name.position)?;
-                self.code.set_location(name.position, None);
-                self.code.emit_u16(Opcode::MakeTypeAlias, name_idx)?;
-                self.compile_store(name)?;
-            }
             Node::OpAssign { target, op, value } => {
-                let Some(opcode) = operator_to_inplace_opcode(op) else {
-                    return Err(CompileError::new(
-                        "matrix multiplication augmented assignment (@=) is not yet supported",
-                        target.position,
-                    ));
-                };
+                let opcode = operator_to_inplace_opcode(op);
                 self.compile_name(target)?;
                 self.compile_expr(value)?;
                 self.code.emit(opcode)?;
@@ -712,12 +763,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 value,
                 target_position,
             } => {
-                let Some(opcode) = operator_to_inplace_opcode(op) else {
-                    return Err(CompileError::new(
-                        "matrix multiplication augmented assignment (@=) is not yet supported",
-                        *target_position,
-                    ));
-                };
+                let opcode = operator_to_inplace_opcode(op);
                 self.compile_expr(target)?;
                 self.compile_expr(index)?;
                 self.code.emit(Opcode::Dup2)?;
@@ -745,13 +791,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 value,
                 target_position,
             } => {
-                let Some(opcode) = operator_to_inplace_opcode(op) else {
-                    return Err(CompileError::new(
-                        "matrix multiplication augmented assignment (@=) is not yet supported",
-                        *target_position,
-                    ));
-                };
-                let name_id = attr.string_id().expect("LoadAttr requires interned attr name");
+                let opcode = operator_to_inplace_opcode(op);
+                let name_id = *attr;
                 let name_idx = self.code.name(name_id, *target_position)?;
                 // Stack: compile object, dup for later store, load attr, apply op, rotate, store
                 self.compile_expr(object)?; // [obj]
@@ -771,7 +812,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 value,
             } => {
                 self.compile_expr(value)?;
-                self.emit_attr_store(object, attr, *target_position)?;
+                self.emit_attr_store(object, *attr, *target_position)?;
             }
             Node::ChainAssign { targets, object } => {
                 // Python evaluates the RHS once, then assigns to each target in
@@ -812,12 +853,13 @@ impl<'a, 'i> Compiler<'a, 'i> {
             Node::FunctionDef { def, decorators } => self.compile_function_def(def, decorators)?,
             Node::ClassDef {
                 name,
+                bases,
+                keywords,
                 body,
                 members,
-                bases,
                 decorators,
                 position,
-            } => self.compile_class_def(name, body, members, bases, decorators, *position)?,
+            } => self.compile_class_def(name, bases, keywords, body, members, decorators, *position)?,
             Node::Try(try_block) => self.compile_try(try_block)?,
             Node::Match {
                 subject,
@@ -827,17 +869,42 @@ impl<'a, 'i> Compiler<'a, 'i> {
             Node::With {
                 context, target, body, ..
             } => self.compile_with(context, target.as_ref(), body)?,
-            Node::Import { names } => {
-                for import_name in names {
-                    self.compile_import(import_name)?;
+            Node::Import { names, lazy } => {
+                for import in names {
+                    if *lazy {
+                        self.compile_lazy_import(
+                            import.module_name,
+                            &import.submodules,
+                            None,
+                            &import.binding,
+                            import.binds_top_level,
+                        )?;
+                    } else {
+                        self.compile_import(import)?;
+                    }
                 }
             }
             Node::ImportFrom {
                 module_name,
                 submodules,
                 names,
+                lazy,
                 position,
-            } => self.compile_import_from(*module_name, submodules, names, *position)?,
+            } => {
+                if *lazy {
+                    for (name, binding) in names {
+                        self.compile_lazy_import(*module_name, submodules, Some(*name), binding, false)?;
+                    }
+                } else {
+                    self.compile_import_from(*module_name, submodules, names, *position)?;
+                }
+            }
+            Node::ImportStar {
+                module_name,
+                submodules,
+                position,
+                ..
+            } => self.compile_import_star(*module_name, submodules, *position)?,
             Node::Break { position } => self.compile_break(*position)?,
             Node::Continue { position } => self.compile_continue(*position)?,
             // These are handled during the prepare phase and produce no bytecode
@@ -966,19 +1033,23 @@ impl<'a, 'i> Compiler<'a, 'i> {
             func_def.is_async,
             body_code,
         )
-        .with_annotate(annotate);
+        .with_generator(func_def.is_generator)
+        .with_annotate(annotate)
+        .with_qualname_prefix(func_def.qualname_prefix)
+        .with_doc(func_def.doc);
         let func_id = self.interns.push_function(function);
 
         // 3. Compile and push default values (evaluated at definition time)
         for default_expr in &func_def.default_exprs {
             self.compile_expr(default_expr)?;
         }
-        let function = self.code.function(func_id, func_pos)?;
+        let func_id_u16 = self.code.function(func_id, func_pos)?;
 
         // 4. Emit MakeFunction or MakeClosure (if has free vars)
         if func_def.free_var_enclosing_slots.is_empty() {
-            // MakeFunction: function (u16) + defaults_count (u8)
-            self.code.emit_u16_u8(Opcode::MakeFunction, function, defaults_count)?;
+            // MakeFunction: func_id (u16) + defaults_count (u8)
+            self.code
+                .emit_u16_u8(Opcode::MakeFunction, func_id_u16, defaults_count)?;
         } else {
             // Push captured cells from enclosing scope.
             for source in &func_def.free_var_enclosing_slots {
@@ -993,9 +1064,9 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 };
                 self.code.emit_load_local(slot)?;
             }
-            // MakeClosure: function (u16) + defaults_count (u8) + cell_count (u8)
+            // MakeClosure: func_id (u16) + defaults_count (u8) + cell_count (u8)
             self.code
-                .emit_u16_u8_u8(Opcode::MakeClosure, function, defaults_count, cell_count)?;
+                .emit_u16_u8_u8(Opcode::MakeClosure, func_id_u16, defaults_count, cell_count)?;
         }
 
         Ok(())
@@ -1023,7 +1094,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
             0,
             false,
             code,
-        );
+        )
+        .with_qualname_prefix(annotate.qualname_prefix);
         Ok(self.interns.push_function(function))
     }
 
@@ -1042,15 +1114,18 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// Modelled on CPython's class-body code object: the class body is compiled
     /// to a synthetic zero-arg function (via
     /// [`emit_make_class_body`](Self::emit_make_class_body)) that runs the class
-    /// statements in its own scope and returns the assembled `Class`. We emit
-    /// that function value, call it with zero args, and bind the result to the
-    /// class name.
+    /// statements in its own scope and returns the namespace `Dict`. We evaluate
+    /// decorator expressions, bases and class keywords, select the metaclass, run
+    /// the class body, build the `Class` object, invoke `__init_subclass__`, apply
+    /// decorators, and bind the result to the class name.
+    #[expect(clippy::too_many_arguments)]
     fn compile_class_def(
         &mut self,
         name: &Identifier,
+        bases: &[SequenceItem],
+        keywords: &[Kwarg],
         body: &PreparedFunctionDef,
         members: &[Identifier],
-        bases: &[ExprLoc],
         decorators: &[ExprLoc],
         position: CodeRange,
     ) -> Result<(), CompileError> {
@@ -1059,30 +1134,73 @@ impl<'a, 'i> Compiler<'a, 'i> {
         for decorator in decorators {
             self.compile_expr(decorator)?;
         }
-        // `type(name, bases, namespace)`: the name and the bases tuple are
-        // pushed here, in the enclosing scope, because that is where CPython
-        // evaluates a base expression. Evaluating one in the class body would
-        // let a base name collide with a member of the same name.
-        let class_name_const = self.code.add_const(Value::InternString(name.name_id))?;
-        self.code.emit_u16(Opcode::LoadConst, class_name_const)?;
-        for base in bases {
-            self.compile_expr(base)?;
+
+        let name_const = self.code.add_const(Value::InternString(name.name_id))?;
+        let default_header = bases.is_empty() && keywords.is_empty();
+        self.code.emit_u16(Opcode::LoadConst, name_const)?;
+        // Evaluate bases and class keywords in source order in the enclosing scope.
+        self.compile_tuple_sequence(bases, position)?;
+
+        // Evaluate `metaclass=` with the other keywords at its position in the header.
+        // Record its position separately so its value can select the constructor and
+        // the remaining keywords can be passed to that constructor in order.
+        let mut kw_names = Vec::with_capacity(keywords.len());
+        let mut metaclass_index = None;
+        for kw in keywords {
+            self.compile_expr(&kw.value)?;
+            if self.interns.get_str(kw.key.name_id) == "metaclass" {
+                metaclass_index = Some(kw_names.len());
+            } else {
+                kw_names.push(self.code.name(kw.key.name_id, position)?);
+            }
         }
-        let base_count = check_collection_size_u16(bases.len(), position)?;
-        self.code.emit_u16(Opcode::BuildTuple, base_count)?;
-        // Build the class-body function/closure value on the stack...
+        let kw_count = u8::try_from(kw_names.len())
+            .map_err(|_| CompileError::new("too many keyword arguments in class definition", position))?;
+        self.code.set_location(position, None);
+        if !default_header {
+            if let Some(index) = metaclass_index {
+                // `index` counts the keywords before `metaclass=`, so the difference
+                // is the number of values above it. Lift the metaclass while
+                // preserving the order of those keyword values.
+                let depth = kw_count - u8::try_from(index).expect("index fits keyword count");
+                if depth != 0 {
+                    self.code.emit_u8(Opcode::LiftToTop, depth)?;
+                }
+            } else {
+                // Start with `type`. A base can supply a more derived metaclass.
+                let type_const = self.code.add_const(Value::from(Type::Type))?;
+                self.code.emit_u16(Opcode::LoadConst, type_const)?;
+            }
+            // A metaclass conflict must raise before the class body runs.
+            // Selection also puts the callable below its arguments, leaving
+            // `[metaclass, name, bases, keyword values...]` on the stack.
+            self.code.emit_u8(Opcode::SelectMetaclass, kw_count)?;
+        }
+
+        // The zero-argument body call leaves the class header on the stack, even
+        // if the body suspends. When the body returns, it pushes the namespace `dict`.
         self.emit_make_class_body(body, members, position)?;
-        // ...call it with zero args — it runs the body and returns the namespace
-        // dict. Record the class statement as the call site so a traceback from
-        // inside the class body attributes this frame to the `class` statement
-        // (like CPython) rather than falling back to `CodeRange::default()`.
+        // Record the class statement as the call site for tracebacks from the body.
         self.code.set_location(position, None);
         self.code.emit_u8(Opcode::CallFunction, 0)?;
-        // ...and the 3-arg `type()` builtin turns the three into the class.
-        self.code.emit_call_builtin_function(BuiltinsFunctions::Type as u8, 3)?;
+        self.code.set_location(position, None);
+        if default_header {
+            // A header without bases or keywords always uses the built-in `type`.
+            // The opcode encodes the callable and consumes just the three arguments.
+            self.code.emit_call_builtin_function(BuiltinsFunctions::Type as u8, 3)?;
+        } else if kw_names.is_empty() {
+            self.code.emit_u8(Opcode::CallFunction, 3)?;
+        } else {
+            // The body returned the namespace above the keyword values. Move it into
+            // the third positional slot so the call sees
+            // `[metaclass, name, bases, namespace, keyword values...]`.
+            self.code.emit_u8(Opcode::SinkTop, kw_count)?;
+            self.code.emit_call_function_kw(3, &kw_names)?;
+        }
+
         // Each call consumes the callable below the current value: `deco(value)`.
-        // Reversed so the bottom-most (last pushed) applies first, and located at
-        // its own decorator so a traceback pins the one that raised, like CPython.
+        // Apply the last decorator in source order first. Record each decorator's
+        // location so a traceback identifies which one raised.
         for decorator in decorators.iter().rev() {
             self.code.set_location(decorator.position, None);
             self.code.emit_u8(Opcode::CallFunction, 1)?;
@@ -1098,26 +1216,73 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// Sibling of [`emit_make_function`](Self::emit_make_function): identical
     /// closure/cell handling, but compiles the body with
     /// [`compile_class_body`](Self::compile_class_body) so the emitted code ends
-    /// by assembling the namespace and returning the `Class`.
+    /// by assembling and returning the namespace `Dict`.
     fn emit_make_class_body(
         &mut self,
         body: &PreparedFunctionDef,
         members: &[Identifier],
         position: CodeRange,
     ) -> Result<(), CompileError> {
-        let flags = self.flags;
+        let flags = ScopeFlags {
+            await_scope: AwaitScope::OutsideFunction,
+            ..self.flags
+        };
+        debug_assert!(
+            body.cell_var_slots.len() <= 1,
+            "class body owns at most the implicit __class__ cell"
+        );
+        let class_cell_slot = body.cell_var_slots.first().copied();
         self.emit_make_callable(body, "class body", |interns, namespace_size| {
-            Self::compile_class_body(&body.body, members, position, interns, namespace_size, flags)
+            Self::compile_class_body(
+                &body.body,
+                members,
+                class_cell_slot,
+                position,
+                interns,
+                namespace_size,
+                flags,
+            )
         })
+    }
+
+    /// Compiles a sequence of elements into a tuple on top of the stack,
+    /// supporting `*unpack` elements via PEP 448 list conversion.
+    fn compile_tuple_sequence(&mut self, elements: &[SequenceItem], position: CodeRange) -> Result<(), CompileError> {
+        if has_unpack_seq(elements) {
+            // Generalized path: build via list then convert for PEP 448 *unpacks
+            self.code.emit_u16(Opcode::BuildList, 0)?;
+            for item in elements {
+                match item {
+                    SequenceItem::Value(e) => {
+                        self.compile_expr(e)?;
+                        self.code.emit_u8(Opcode::ListAppend, 0)?;
+                    }
+                    SequenceItem::Unpack(e) => {
+                        self.compile_expr(e)?;
+                        self.code.emit(Opcode::ListExtend)?;
+                    }
+                }
+            }
+            self.code.emit(Opcode::ListToTuple)?;
+        } else {
+            // Fast path: all values, single BuildTuple.
+            for item in elements {
+                if let SequenceItem::Value(e) = item {
+                    self.compile_expr(e)?;
+                }
+            }
+            let count = check_collection_size_u16(elements.len(), position)?;
+            self.code.emit_u16(Opcode::BuildTuple, count)?;
+        }
+        Ok(())
     }
 
     /// Compiles a class body, mirroring
     /// [`compile_function_body`](Self::compile_function_body) but replacing the
-    /// implicit `LoadNone; ReturnValue` tail with the namespace dict: for each
-    /// member (in source order) push `LoadConst <name>` and the member's value
-    /// from its class-body slot, build the dict, and return it. The caller
-    /// passes it to the 3-arg `type()` builtin along with the class name and
-    /// the bases, both of which belong to the enclosing scope.
+    /// implicit `LoadNone; ReturnValue` tail with code that builds the namespace
+    /// `Dict` and returns it: for each member (in source order) push
+    /// `LoadConst <name>` and the member's value from its class-body slot, build
+    /// the namespace dict, then `ReturnValue`.
     ///
     /// Members are plain locals (the prepare phase forces class-body locals to
     /// never be cells — see `prepare_class_def`), so [`compile_name`](Self::compile_name)
@@ -1126,36 +1291,39 @@ impl<'a, 'i> Compiler<'a, 'i> {
     fn compile_class_body(
         body: &[PreparedNode],
         members: &[Identifier],
+        class_cell_slot: Option<NamespaceId>,
         position: CodeRange,
         interns: &mut CompileInterns<'_>,
         num_locals: u16,
         flags: ScopeFlags,
     ) -> Result<Code, CompileError> {
-        let flags = ScopeFlags {
-            await_refusal: Some(AWAIT_OUTSIDE_FUNCTION),
-            yield_refusal: Some(YIELD_OUTSIDE_FUNCTION),
-            ..flags
-        };
         let mut compiler = Compiler::new(interns, false, num_locals, flags);
+        compiler.is_class_scope = true;
         compiler.compile_block(body)?;
 
         // Assembly errors (e.g. resource limits while building the dict)
         // should point at the class statement, not the last member's line.
         compiler.code.set_location(position, None);
 
-        // The namespace dict: (name, value) for each member in source order.
-        // The caller turns it into the class, because the name and the bases
-        // belong to the enclosing scope.
+        // Build the namespace dict: (name, value) for each member in order.
         for member in members {
             let name_const = compiler.code.add_const(Value::InternString(member.name_id))?;
             compiler.code.emit_u16(Opcode::LoadConst, name_const)?;
             compiler.compile_name(member)?;
         }
-        let member_count = check_collection_size_u16(members.len(), position)?;
+        if let Some(cell_slot) = class_cell_slot {
+            let classcell_id = compiler.interns.intern_static(StaticStrings::DunderClasscell);
+            let name_const = compiler.code.add_const(Value::InternString(classcell_id))?;
+            compiler.code.emit_u16(Opcode::LoadConst, name_const)?;
+            compiler.code.emit_load_local(cell_slot.as_u16())?;
+        }
+        let dict_len = members.len() + usize::from(class_cell_slot.is_some());
+        let member_count = check_collection_size_u16(dict_len, position)?;
         compiler.code.emit_u16(Opcode::BuildDict, member_count)?;
         compiler.code.emit(Opcode::ReturnValue)?;
 
         Ok(compiler.finish())
+        // drop-lint: ignore drop bytecode::compiler::Compiler<'_, '_> — TODO: triage refcount finding.
     }
 
     /// Compiles an import, resolving the module only when execution reaches it.
@@ -1173,6 +1341,55 @@ impl<'a, 'i> Compiler<'a, 'i> {
             self.code.emit(Opcode::Pop)?;
         }
         self.compile_store(&import.binding)
+    }
+
+    /// Compiles an independent resolver for one binding, using the same import opcodes as an eager import.
+    fn compile_lazy_import(
+        &mut self,
+        module_name: StringId,
+        submodules: &[Submodule],
+        attribute: Option<StringId>,
+        binding: &Identifier,
+        binds_root: bool,
+    ) -> Result<(), CompileError> {
+        let position = binding.position;
+        let mut resolver = Compiler::new(self.interns, false, 0, self.flags);
+        resolver.code.set_location(position, None);
+        let module = resolver.code.name(module_name, position)?;
+        resolver.code.emit_u16(Opcode::LoadModule, module)?;
+        if !binds_root {
+            resolver.compile_submodules(submodules, position)?;
+        }
+        if let Some(name) = attribute {
+            let name = resolver.code.name(name, position)?;
+            resolver.code.emit_u16(Opcode::LoadAttrImport, name)?;
+        }
+        resolver.code.emit(Opcode::ReturnValue)?;
+        let code = resolver.finish();
+        let mut function = Function::new(
+            *binding,
+            Signature::default(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
+            code,
+        );
+        function.lazy_import = Some(Box::new(LazyImportSpec {
+            module: submodules.last().map_or(module_name, |submodule| submodule.path),
+            attribute,
+            binds_root,
+        }));
+        let id = self.interns.push_function(function);
+        let function = self.code.function(id, position)?;
+
+        self.code.set_location(position, None);
+        self.code.emit_u16(Opcode::LoadLazyImport, function)?;
+        self.compile_store(binding)
+        // drop-lint: ignore drop bytecode::compiler::Compiler<'_, '_> -- The resolver's constant pool is empty even on error.
     }
 
     /// Replaces the stack top with each successive submodule of a dotted import.
@@ -1203,11 +1420,47 @@ impl<'a, 'i> Compiler<'a, 'i> {
             if i < names.len() - 1 {
                 self.code.emit(Opcode::Dup)?;
             }
-            // LoadModule or the last LoadSubmodule saved the error's module name on the frame.
             let name_idx = self.code.name(*import_name, position)?;
+            // LoadModule or the last LoadSubmodule saved the error's module name on the frame.
             self.code.emit_u16(Opcode::LoadAttrImport, name_idx)?;
             self.compile_store(binding)?;
         }
+        Ok(())
+    }
+
+    /// Compiles `from m import *` as a loop over the names the module exports,
+    /// binding each by name since none is known at compile time:
+    ///
+    /// ```text
+    /// LoadModule m (+ LoadSubmodule ...)   [m]
+    /// ImportStar NAMES; GetIter            [m, iter]
+    /// loop: ForIter end                    [m, iter, name]
+    /// ImportStar LOAD                      [m, iter, name, value]  (may suspend)
+    /// ImportStar BIND; Jump loop           [m, iter]
+    /// end: Pop                             []
+    /// ```
+    ///
+    /// `LOAD` is separate from `BIND` so a property such as `os.environ` can
+    /// suspend for the host and resume with its value on the stack.
+    fn compile_import_star(
+        &mut self,
+        module_name: StringId,
+        submodules: &[Submodule],
+        position: CodeRange,
+    ) -> Result<(), CompileError> {
+        self.code.set_location(position, None);
+        let module_idx = self.code.name(module_name, position)?;
+        self.code.emit_u16(Opcode::LoadModule, module_idx)?;
+        self.compile_submodules(submodules, position)?;
+        self.code.emit_u8(Opcode::ImportStar, IMPORT_STAR_NAMES)?;
+        self.code.emit(Opcode::GetIter)?;
+        let loop_start = self.code.current_jump_target();
+        let end_jump = self.code.emit_jump(Opcode::ForIter)?;
+        self.code.emit_u8(Opcode::ImportStar, IMPORT_STAR_LOAD)?;
+        self.code.emit_u8(Opcode::ImportStar, IMPORT_STAR_BIND)?;
+        self.code.emit_jump_to(Opcode::Jump, loop_start)?;
+        self.code.patch_jump(end_jump)?;
+        self.code.emit(Opcode::Pop)?;
         Ok(())
     }
 
@@ -1243,13 +1496,14 @@ impl<'a, 'i> Compiler<'a, 'i> {
             }
 
             Expr::ChainCmp { left, comparisons } => {
-                self.compile_chain_comparison(left, comparisons, expr_loc.position)?;
+                self.compile_chain_comparison(left, comparisons, expr_loc.position, ExprResult::Value)?;
             }
 
             Expr::Not(operand) => {
                 self.compile_expr(operand)?;
                 // Restore the full expression's position for traceback caret range
                 self.code.set_location(expr_loc.position, None);
+                self.code.emit(Opcode::ToBool)?;
                 self.code.emit(Opcode::UnaryNot)?;
             }
 
@@ -1305,34 +1559,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             }
 
             Expr::Tuple(elements) => {
-                if has_unpack_seq(elements) {
-                    // Generalized path: build via list then convert for PEP 448 *unpacks
-                    self.code.emit_u16(Opcode::BuildList, 0)?;
-                    for item in elements {
-                        match item {
-                            SequenceItem::Value(e) => {
-                                self.compile_expr(e)?;
-                                self.code.emit_u8(Opcode::ListAppend, 0)?;
-                            }
-                            SequenceItem::Unpack(e) => {
-                                self.compile_expr(e)?;
-                                self.code.emit(Opcode::ListExtend)?;
-                            }
-                        }
-                    }
-                    self.code.emit(Opcode::ListToTuple)?;
-                } else {
-                    // Fast path: all values, single BuildTuple.
-                    // SAFETY: has_unpack_seq(elements) is false, so every item is Value.
-                    for item in elements {
-                        let SequenceItem::Value(e) = item else {
-                            unreachable!("tuple fast path: only Value items")
-                        };
-                        self.compile_expr(e)?;
-                    }
-                    let count = check_collection_size_u16(elements.len(), expr_loc.position)?;
-                    self.code.emit_u16(Opcode::BuildTuple, count)?;
-                }
+                self.compile_tuple_sequence(elements, expr_loc.position)?;
             }
 
             Expr::Dict(dict_items) => {
@@ -1408,14 +1635,14 @@ impl<'a, 'i> Compiler<'a, 'i> {
             }
 
             Expr::IfElse { test, body, orelse } => {
-                self.compile_if_else_expr(test, body, orelse)?;
+                self.compile_if_else_expr(test, body, orelse, ExprResult::Value)?;
             }
 
             Expr::AttrGet { object, attr } => {
                 self.compile_expr(object)?;
                 // Restore the full expression's position for traceback caret range
                 self.code.set_location(expr_loc.position, None);
-                let name_id = attr.string_id().expect("LoadAttr requires interned attr name");
+                let name_id = *attr;
                 let name_idx = self.code.name(name_id, expr_loc.position)?;
                 self.code.emit_u16(Opcode::LoadAttr, name_idx)?;
             }
@@ -1429,7 +1656,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_expr(object)?;
 
                 // Compile the attribute call arguments and emit CallAttr
-                self.compile_method_call(attr, args, expr_loc.position)?;
+                self.compile_method_call(*attr, args, expr_loc.position)?;
             }
 
             Expr::IndirectCall { callable, args } => {
@@ -1440,12 +1667,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_call_args(args, expr_loc.position)?;
             }
 
+            Expr::TString(template) => self.compile_tstring(template, expr_loc.position)?,
             Expr::FString(parts) => {
                 // Compile each part and build the f-string
                 let part_count = self.compile_fstring_parts(parts)?;
                 self.code.emit_u16(Opcode::BuildFString, part_count)?;
             }
-            Expr::TString(template) => self.compile_tstring(template, expr_loc.position)?,
 
             Expr::ListComp {
                 elt,
@@ -1472,6 +1699,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.compile_dict_comp(key, value, generators, captured_slots)?;
             }
 
+            Expr::Generator(generator) => self.compile_generator_expression(generator)?,
+            Expr::GeneratorRaw { .. } => unreachable!("unprepared generator expression"),
             Expr::Lambda { func_def } => {
                 self.compile_lambda(func_def)?;
             }
@@ -1480,88 +1709,40 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 // LambdaRaw should be converted to Lambda during prepare phase
                 unreachable!("Expr::LambdaRaw should not exist after prepare phase")
             }
-            Expr::GenExprRaw { .. } => {
-                // GenExprRaw should be converted to Lambda during prepare phase
-                unreachable!("Expr::GenExprRaw should not exist after prepare phase")
-            }
-
-            Expr::YieldFrom(value) => {
-                if let Some(refusal) = self.flags.yield_refusal {
-                    return Err(CompileError::new(refusal, expr_loc.position));
-                }
-                // The delegation loop, which is one `Send` step per turn:
-                //
-                //   <value>; GetIter     receiver
-                //   LoadNone             receiver, None: the first send
-                // start:
-                //   Send -> done         receiver, yielded  (or jumps to done)
-                //   Yield                receiver, sent-in
-                //   Jump start
-                // done:                  what the receiver returned
-                //
-                // The receiver stays beneath the value being passed either way,
-                // so `Yield` hands out what the inner one yielded and leaves
-                // what was sent in exactly where the next `Send` wants it.
-                self.compile_expr(value)?;
-                self.code.set_location(expr_loc.position, None);
-                // A generator is its own iterator, so this passes one straight
-                // through and calls `iter()` on anything else.
-                self.code.mark_generator();
-                self.code.emit(Opcode::GetIter)?;
-                self.code.emit(Opcode::LoadNone)?;
-                let start = self.code.current_jump_target();
-                let done = self.code.emit_jump(Opcode::Send)?;
-                self.code.emit(Opcode::Yield)?;
-                self.code.emit_jump_to(Opcode::Jump, start)?;
-                self.code.patch_jump(done)?;
-            }
-
-            Expr::Yield(value) => {
-                if let Some(refusal) = self.flags.yield_refusal {
-                    return Err(CompileError::new(refusal, expr_loc.position));
-                }
-                // `yield` with no value yields `None`, so the instruction always
-                // has exactly one operand to take.
-                match value {
-                    Some(value) => self.compile_expr(value)?,
-                    None => self.code.emit(Opcode::LoadNone)?,
-                }
-                self.code.set_location(expr_loc.position, None);
-                self.code.mark_generator();
-                self.code.emit(Opcode::Yield)?;
-            }
 
             Expr::Await(value) => {
-                if let Some(refusal) = self.flags.await_refusal {
-                    return Err(CompileError::new(refusal, expr_loc.position));
+                match self.flags.await_scope {
+                    AwaitScope::OutsideAsyncFunction => {
+                        return Err(CompileError::new("'await' outside async function", expr_loc.position));
+                    }
+                    AwaitScope::OutsideFunction => {
+                        return Err(CompileError::new("'await' outside function", expr_loc.position));
+                    }
+                    AwaitScope::Allowed => self.awaits = true,
                 }
-                // The same delegation loop `yield from` compiles to, which is
-                // how CPython compiles an `await` too:
-                //
-                //   <value>; Await       receiver
-                //   LoadNone             receiver, None: the first send
-                // start:
-                //   Send -> done         receiver, yielded  (or jumps to done)
-                //   Yield                receiver, sent-in
-                //   Jump start
-                // done:                  what the receiver settled on
-                //
-                // `Await` leaves what drives the wait: a coroutine, a future,
-                // or what the object's own `__await__` handed back. `Send`
-                // steps it, and the `Yield` between the two is reached only by
-                // a `__await__` that yields, which is how a word of a model
-                // says an act to whoever drives its frame.
+                // As CPython compiles it: the awaitable's iterator, then the delegation
+                // `yield from` compiles to, which a future skips (see `GetAwaitable`).
                 self.compile_expr(value)?;
                 // Restore the full expression's position for traceback caret range
                 self.code.set_location(expr_loc.position, None);
-                self.code.mark_coroutine();
-                self.code.emit(Opcode::Await)?;
+                self.code.emit(Opcode::GetAwaitable)?;
                 self.code.emit(Opcode::LoadNone)?;
-                let start = self.code.current_jump_target();
-                let done = self.code.emit_jump(Opcode::Send)?;
-                self.code.emit(Opcode::Yield)?;
-                self.code.emit_jump_to(Opcode::Jump, start)?;
-                self.code.patch_jump(done)?;
+                self.code.emit_u8(Opcode::Yield, YIELD_FROM)?;
+            }
+
+            Expr::Yield(value) => {
+                self.compile_expr(value)?;
+                self.code.set_location(expr_loc.position, None);
+                self.code.emit_u8(Opcode::Yield, YIELD_VALUE)?;
+            }
+
+            Expr::YieldFrom(value) => {
+                // `[iterator, sent]`: the first advance sends `None`, as `next()` does.
+                self.compile_expr(value)?;
+                self.code.set_location(expr_loc.position, None);
+                self.code.emit(Opcode::GetIter)?;
+                self.code.emit(Opcode::LoadNone)?;
+                self.code.emit_u8(Opcode::Yield, YIELD_FROM)?;
             }
 
             Expr::Slice { lower, upper, step } => {
@@ -1657,6 +1838,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     self.code.emit_load_local(slot)
                 }
             }
+            NameScope::Global if self.class_annotations_global(ident) => self.code.emit_name_op(
+                Opcode::LoadName,
+                slot,
+                ident.name_id,
+                NAME_GLOBAL_ONLY | NAME_REQUIRE_BINDING,
+            ),
             NameScope::Global if self.flags.globals_by_name => {
                 self.code
                     .emit_name_op(Opcode::LoadName, slot, ident.name_id, NAME_GLOBAL_ONLY)
@@ -1698,6 +1885,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
     fn compile_name_callable(&mut self, ident: &Identifier) -> Result<(), CompileError> {
         let slot = ident.namespace_id().as_u16();
         match ident.scope {
+            NameScope::Global if self.class_annotations_global(ident) => self.compile_name(ident),
             NameScope::Global if self.flags.globals_by_name => {
                 self.code
                     .emit_name_op(Opcode::LoadName, slot, ident.name_id, NAME_CALLABLE | NAME_GLOBAL_ONLY)
@@ -1717,6 +1905,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
             // Local, Cell, and CompVar can't be external functions - use regular load
             NameScope::Local | NameScope::Cell | NameScope::CompVar => self.compile_name(ident),
         }
+    }
+
+    /// Class annotation lookups cannot fall back to Monty's synthetic module dict.
+    fn class_annotations_global(&self, ident: &Identifier) -> bool {
+        self.is_class_scope && self.flags.future_annotations && self.interns.get_str(ident.name_id) == "__annotations__"
     }
 
     /// Compiles storing the top of stack to a variable.
@@ -1807,31 +2000,85 @@ impl<'a, 'i> Compiler<'a, 'i> {
         right: &ExprLoc,
         parent_pos: CodeRange,
     ) -> Result<(), CompileError> {
-        match op {
-            // Short-circuit AND: evaluate left, jump if falsy
-            Operator::And => {
-                self.compile_expr(left)?;
-                let end_jump = self.code.emit_jump(Opcode::JumpIfFalseOrPop)?;
-                self.compile_expr(right)?;
-                self.code.patch_jump(end_jump)?;
-            }
+        if matches!(op, Operator::And | Operator::Or) {
+            self.compile_bool_op(left, op, right, ExprResult::Value)
+        } else {
+            self.compile_expr(left)?;
+            self.compile_expr(right)?;
+            self.code.set_location(parent_pos, None);
+            self.code.emit(operator_to_opcode(op))
+        }
+    }
 
-            // Short-circuit OR: evaluate left, jump if truthy
-            Operator::Or => {
-                self.compile_expr(left)?;
-                let end_jump = self.code.emit_jump(Opcode::JumpIfTrueOrPop)?;
-                self.compile_expr(right)?;
-                self.code.patch_jump(end_jump)?;
-            }
+    /// Passes the left operand's already-computed truth to the caller on short circuit.
+    fn compile_bool_op(
+        &mut self,
+        left: &ExprLoc,
+        op: &Operator,
+        right: &ExprLoc,
+        result: ExprResult,
+    ) -> Result<(), CompileError> {
+        let left_result = if result == ExprResult::Value {
+            ExprResult::ShortCircuitValueAndTruth
+        } else {
+            result
+        };
+        self.compile_expr_result(left, left_result)?;
+        let jump = match (op, result) {
+            (Operator::And, ExprResult::Value) => Opcode::JumpIfFalse,
+            (Operator::Or, ExprResult::Value) => Opcode::JumpIfTrue,
+            (Operator::And, _) => Opcode::JumpIfFalseOrPop,
+            (Operator::Or, _) => Opcode::JumpIfTrueOrPop,
+            _ => unreachable!("not a boolean operator"),
+        };
+        let end = self.code.emit_jump(jump)?;
+        if left_result.retains_operand() {
+            self.code.emit(Opcode::Pop)?;
+        }
+        self.compile_expr_result(right, result)?;
+        self.code.patch_jump(end)
+    }
 
-            // Regular binary operators
+    /// Compiles a truth context without re-testing a short-circuited operand.
+    pub(super) fn compile_expr_result(&mut self, expr: &ExprLoc, result: ExprResult) -> Result<(), CompileError> {
+        if result == ExprResult::Value {
+            return self.compile_expr(expr);
+        }
+        match &expr.expr {
+            Expr::Op {
+                left,
+                op: op @ (Operator::And | Operator::Or),
+                right,
+            } => self.compile_bool_op(left, op, right, result),
+            Expr::ChainCmp { left, comparisons } if result != ExprResult::ShortCircuitValueAndTruth => {
+                self.compile_chain_comparison(left, comparisons, expr.position, result)
+            }
+            Expr::IfElse { test, body, orelse } if result != ExprResult::ShortCircuitValueAndTruth => {
+                self.compile_if_else_expr(test, body, orelse, result)
+            }
+            Expr::Not(operand) if result != ExprResult::ShortCircuitValueAndTruth => {
+                self.compile_expr_result(operand, ExprResult::Truth)?;
+                self.code.set_location(expr.position, None);
+                self.code.emit(Opcode::UnaryNot)?;
+                if result == ExprResult::ValueAndTruth {
+                    self.code.emit(Opcode::Dup)?;
+                }
+                Ok(())
+            }
             _ => {
-                self.compile_expr(left)?;
-                self.compile_expr(right)?;
-                // Restore the full expression's position for traceback caret range
-                self.code.set_location(parent_pos, None);
-                self.code.emit(operator_to_opcode(op))?;
+                self.compile_expr(expr)?;
+                self.emit_expr_truth(result)
             }
+        }
+    }
+
+    /// Converts the stack-top value to truth when requested, preserving it for failure details.
+    fn emit_expr_truth(&mut self, result: ExprResult) -> Result<(), CompileError> {
+        if result.retains_operand() {
+            self.code.emit(Opcode::Dup)?;
+        }
+        if result != ExprResult::Value {
+            self.code.emit(Opcode::ToBool)?;
         }
         Ok(())
     }
@@ -1848,13 +2095,15 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// Dup                 # Stack: [a, b, b]
     /// Rot3                # Stack: [b, a, b]
     /// CompareLt           # Stack: [b, result1]
-    /// JumpIfFalseOrPop    # if false: jump to cleanup; if true: pop, stack=[b]
+    /// Dup; ToBool         # Stack: [b, result1, bool(result1)]
+    /// JumpIfFalse @cleanup
+    /// Pop                 # Stack: [b]
     /// eval c              # Stack: [b, c]
     /// CompareLt           # Stack: [result2]
     /// Jump @end
-    /// @cleanup:           # Stack: [b, False]
-    /// Rot2                # Stack: [False, b]
-    /// Pop                 # Stack: [False]
+    /// @cleanup:           # Stack: [b, result1]
+    /// Rot2                # Stack: [result1, b]
+    /// Pop                 # Stack: [result1]
     /// @end:
     /// ```
     fn compile_chain_comparison(
@@ -1862,6 +2111,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         left: &ExprLoc,
         comparisons: &[(CmpOperator, ExprLoc)],
         position: CodeRange,
+        result: ExprResult,
     ) -> Result<(), CompileError> {
         let n = comparisons.len();
 
@@ -1890,20 +2140,29 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
             if !is_last {
                 // Short-circuit: if false, jump to cleanup
-                let jump = self.code.emit_jump(Opcode::JumpIfFalseOrPop)?;
+                let jump = if result == ExprResult::Truth {
+                    self.code.emit_truth_jump(Opcode::JumpIfFalse)?
+                } else {
+                    self.code.emit_truth_jump_or_pop(Opcode::JumpIfFalse)?
+                };
                 cleanup_jumps.push(jump);
             }
         }
+        self.emit_expr_truth(result)?;
 
         // Jump past cleanup (result already on stack).
         let end_jump = self.code.emit_jump(Opcode::Jump)?;
 
-        // Cleanup: remove the saved intermediate value, keep False result.
         for jump in cleanup_jumps {
             self.code.patch_jump(jump)?;
         }
-        self.code.emit(Opcode::Rot2)?; // [False, intermediate]
-        self.code.emit(Opcode::Pop)?; // [False]
+        if result != ExprResult::Truth {
+            self.code.emit(Opcode::Rot2)?;
+        }
+        self.code.emit(Opcode::Pop)?;
+        if result != ExprResult::Value {
+            self.code.emit(Opcode::LoadFalse)?;
+        }
 
         self.code.patch_jump(end_jump)?;
         Ok(())
@@ -1920,7 +2179,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         body: &'a [PreparedNode],
         or_else: &'a [PreparedNode],
     ) -> Result<(), CompileError> {
-        self.compile_expr(test)?;
+        self.compile_expr_result(test, ExprResult::Truth)?;
 
         if or_else.is_empty() {
             // Simple if without else
@@ -1940,15 +2199,20 @@ impl<'a, 'i> Compiler<'a, 'i> {
     }
 
     /// Compiles a ternary conditional expression.
-    fn compile_if_else_expr(&mut self, test: &ExprLoc, body: &ExprLoc, orelse: &ExprLoc) -> Result<(), CompileError> {
-        self.compile_expr(test)?;
+    fn compile_if_else_expr(
+        &mut self,
+        test: &ExprLoc,
+        body: &ExprLoc,
+        orelse: &ExprLoc,
+        result: ExprResult,
+    ) -> Result<(), CompileError> {
+        self.compile_expr_result(test, ExprResult::Truth)?;
         let else_jump = self.code.emit_jump(Opcode::JumpIfFalse)?;
-        self.compile_expr(body)?;
+        self.compile_expr_result(body, result)?;
         let end_jump = self.code.emit_jump(Opcode::Jump)?;
         self.code.patch_jump(else_jump)?;
-        self.compile_expr(orelse)?;
-        self.code.patch_jump(end_jump)?;
-        Ok(())
+        self.compile_expr_result(orelse, result)?;
+        self.code.patch_jump(end_jump)
     }
 
     /// Compiles a function call expression.
@@ -1978,7 +2242,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         // - Callable must be a builtin type constructor (known at compile time)
         // - Arguments must be positional-only (Empty, One, Two, or Args)
         if let Callable::Builtin(Builtins::Type(t)) = callable
-            && let Some(type_id) = Type::from(*t).callable_to_u8()
+            && let Some(type_id) = t.callable_to_u8()
             && let Some(arg_count) = self.compile_builtin_call(args, call_pos)?
         {
             // Optimization applied - CallBuiltinType emitted
@@ -2414,7 +2678,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         Ok(())
     }
 
-    /// Returns the best available function name operand for call-site error messages.
+    /// Returns the best available function name id for call-site error messages.
     ///
     /// This is primarily used by `DictMerge` during `**kwargs` unpacking so
     /// duplicate-key and non-mapping errors can mention the actual callee name.
@@ -2442,11 +2706,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 let name: &'static str = function.into();
                 self.interns.get_string_id_by_name(name)?
             }
-            Builtins::ExcType(exc_type) => self.interns.get_string_id_by_name(&exc_type.to_string())?,
-            Builtins::Type(type_) => {
-                let name = Type::from(type_).builtin_name()?;
-                self.interns.get_string_id_by_name(name)?
-            }
+            Builtins::Type(type_) => self.interns.get_string_id_by_name(type_.builtin_name()?)?,
         };
 
         Some(name_id)
@@ -2455,34 +2715,54 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// Compiles an attribute call on an object.
     ///
     /// The object should already be on the stack. This compiles the arguments
-    /// and emits a CallAttr opcode with the attribute name and arg count.
+    /// and emits the call with the selected target below its arguments.
     fn compile_method_call(
         &mut self,
-        attr: &EitherStr,
+        attr: StringId,
         args: &ArgExprs,
         call_pos: CodeRange,
     ) -> Result<(), CompileError> {
         // Get the interned attribute name, converted up-front so the limit check
         // happens once per method call rather than at every emit-site below.
-        let name_id = attr.string_id().expect("CallAttr requires interned attr name");
-        let name_idx = self.code.name(name_id, call_pos)?;
+        let name_idx = self.code.name(attr, call_pos)?;
 
-        // Compile arguments based on the argument type
+        // Lookup can raise before any argument runs. Attribute the error to the call, not the receiver.
+        self.code.set_location(call_pos, None);
+        let unpacking = matches!(
+            args,
+            ArgExprs::GeneralizedCall { .. }
+                | ArgExprs::ArgsKargs { var_args: Some(_), .. }
+                | ArgExprs::ArgsKargs {
+                    var_kwargs: Some(_),
+                    ..
+                }
+        );
+        if unpacking {
+            // MethodDictMerge needs the original receiver even when the target takes no implicit argument.
+            self.code.emit(Opcode::Dup)?;
+        }
+        if !matches!(args, ArgExprs::Empty) {
+            self.code.emit_u16(Opcode::PrepareCallAttr, name_idx)?;
+        }
+        if unpacking {
+            // Keep the receiver directly below the unpacked arguments, where MethodDictMerge expects it.
+            // [original, implicit, target] -> [implicit, target, original]
+            self.code.emit(Opcode::Rot3)?;
+            self.code.emit(Opcode::Rot3)?;
+        }
         match args {
-            ArgExprs::Empty => {
-                self.code.set_location(call_pos, None);
-                self.code.emit_u16_u8(Opcode::CallAttr, name_idx, 0)?;
-            }
+            // An empty call has no intervening argument code.
+            ArgExprs::Empty => self.code.emit_u16_u8(Opcode::CallAttr, name_idx, 0)?,
             ArgExprs::One(arg) => {
                 self.compile_expr(arg)?;
                 self.code.set_location(call_pos, None);
-                self.code.emit_u16_u8(Opcode::CallAttr, name_idx, 1)?;
+                self.code.emit_call_prepared_attr(name_idx, 1, &[])?;
             }
             ArgExprs::Two(arg1, arg2) => {
                 self.compile_expr(arg1)?;
                 self.compile_expr(arg2)?;
                 self.code.set_location(call_pos, None);
-                self.code.emit_u16_u8(Opcode::CallAttr, name_idx, 2)?;
+                self.code.emit_call_prepared_attr(name_idx, 2, &[])?;
             }
             ArgExprs::Args(args) => {
                 // Check argument count limit
@@ -2497,7 +2777,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 }
                 let arg_count = u8::try_from(args.len()).expect("argument count exceeds u8");
                 self.code.set_location(call_pos, None);
-                self.code.emit_u16_u8(Opcode::CallAttr, name_idx, arg_count)?;
+                self.code.emit_call_prepared_attr(name_idx, arg_count, &[])?;
             }
             ArgExprs::Kwargs(kwargs) => {
                 // Keyword-only method call
@@ -2514,7 +2794,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     kwname_ids.push(self.code.name(kwarg.key.name_id, call_pos)?);
                 }
                 self.code.set_location(call_pos, None);
-                self.code.emit_call_attr_kw(name_idx, 0, &kwname_ids)?;
+                self.code.emit_call_prepared_attr(name_idx, 0, &kwname_ids)?;
             }
             ArgExprs::ArgsKargs {
                 args,
@@ -2522,10 +2802,10 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 var_args,
                 var_kwargs,
             } => {
-                // Check if there's unpacking - use CallAttrExtended
+                // Check if there's unpacking - use CallPreparedAttrExtended
                 if var_args.is_some() || var_kwargs.is_some() {
                     return self.compile_method_call_with_unpacking(
-                        name_id,
+                        attr,
                         args.as_ref(),
                         var_args.as_ref(),
                         kwargs.as_ref(),
@@ -2534,7 +2814,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     );
                 }
 
-                // No unpacking - use CallAttrKw for efficiency
+                // No unpacking - use CallPreparedAttr for efficiency
                 let pos_count = args.as_ref().map_or(0, Vec::len);
                 let kw_count = kwargs.as_ref().map_or(0, Vec::len);
 
@@ -2568,7 +2848,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 }
 
                 self.code.set_location(call_pos, None);
-                self.code.emit_call_attr_kw(
+                self.code.emit_call_prepared_attr(
                     name_idx,
                     u8::try_from(pos_count).expect("positional arg count exceeds u8"),
                     &kwname_ids,
@@ -2577,7 +2857,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             ArgExprs::GeneralizedCall { args, kwargs } => {
                 // PEP 448: generalized unpacking on a method call.
                 // Receiver is already on the stack; build args tuple and kwargs dict,
-                // then emit CallAttrExtended.
+                // then emit CallPreparedAttrExtended.
                 let func_name_id = name_idx;
                 let has_kwargs = !kwargs.is_empty();
 
@@ -2617,10 +2897,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     }
                 }
 
-                // 3. Emit CallAttrExtended
+                // 3. Emit CallPreparedAttrExtended
                 self.code.set_location(call_pos, None);
                 let flags = u8::from(has_kwargs);
-                self.code.emit_u16_u8(Opcode::CallAttrExtended, func_name_id, flags)?;
+                self.code
+                    .emit_u16_u8(Opcode::CallPreparedAttrExtended, func_name_id, flags)?;
             }
         }
         Ok(())
@@ -2629,7 +2910,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// Compiles a method call with `*args` and/or `**kwargs` unpacking.
     ///
     /// The receiver object should already be on the stack. This builds the args tuple
-    /// and optional kwargs dict, then emits `CallAttrExtended`.
+    /// and optional kwargs dict, then emits `CallPreparedAttrExtended`.
     fn compile_method_call_with_unpacking(
         &mut self,
         name_id: StringId,
@@ -2640,7 +2921,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         call_pos: CodeRange,
     ) -> Result<(), CompileError> {
         // Convert the attribute name id up front so the overflow check happens
-        // once and both `DictMerge` (for error messages) and `CallAttrExtended`
+        // once and both `DictMerge` (for error messages) and `CallPreparedAttrExtended`
         // can reuse the converted value.
         let name_idx = self.code.name(name_id, call_pos)?;
         // 1. Build args tuple
@@ -2689,10 +2970,11 @@ impl<'a, 'i> Compiler<'a, 'i> {
             }
         }
 
-        // 3. Call the method with CallAttrExtended
+        // 3. Call the method with CallPreparedAttrExtended
         self.code.set_location(call_pos, None);
         let flags = u8::from(has_kwargs);
-        self.code.emit_u16_u8(Opcode::CallAttrExtended, name_idx, flags)?;
+        self.code
+            .emit_u16_u8(Opcode::CallPreparedAttrExtended, name_idx, flags)?;
         Ok(())
     }
 
@@ -2785,7 +3067,6 @@ impl<'a, 'i> Compiler<'a, 'i> {
             break_jumps: Vec::new(),
         }));
 
-        // ForIter: advance iterator or jump to end
         let end_jump = self.code.emit_jump(Opcode::ForIter)?;
 
         // Store current value to target (handles both single identifiers and tuple unpacking)
@@ -2796,7 +3077,6 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
         // Jump back to loop start
         self.code.emit_jump_to(Opcode::Jump, loop_start)?;
-        // End of loop - ForIter jumps here when iterator is exhausted
         self.code.patch_jump(end_jump)?;
 
         // Pop loop block before compiling else block
@@ -2851,7 +3131,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             break_jumps: Vec::new(),
         }));
 
-        self.compile_expr(test)?;
+        self.compile_expr_result(test, ExprResult::Truth)?;
         let end_jump = self.code.emit_jump(Opcode::JumpIfFalse)?;
 
         self.compile_block(body)?;
@@ -3058,6 +3338,49 @@ impl<'a, 'i> Compiler<'a, 'i> {
     // Comprehension Compilation
     // ========================================================================
 
+    /// Creates a generator function and calls it with the enclosing scope's first iterator.
+    fn compile_generator_expression(&mut self, generator: &PreparedGeneratorExpression) -> Result<(), CompileError> {
+        let PreparedGeneratorExpression {
+            func_def,
+            elt,
+            generators,
+            captured_slots,
+        } = generator;
+        check_comp_generators(generators.len(), elt.position)?;
+        let flags = ScopeFlags {
+            await_scope: AwaitScope::OutsideAsyncFunction,
+            ..self.flags
+        };
+        self.emit_make_callable(func_def, "generator expression", |interns, namespace_size| {
+            let mut body = Compiler::new(interns, false, namespace_size, flags);
+            body.code.set_location(generators[0].iter.position, None);
+            let iterator = func_def
+                .signature
+                .param_names()
+                .next()
+                .expect("generator iterator parameter");
+            body.code.register_local_name(0, iterator);
+            for (slot, name) in func_def.free_var_slots.iter().zip(&func_def.free_var_names) {
+                body.code.register_local_name(slot.as_u16(), *name);
+            }
+            body.enter_captured_comp_cells(captured_slots, elt.position)?;
+            body.code.emit_load_local(0)?;
+            body.compile_comprehension_generators(generators, 0, true, |body| {
+                body.compile_expr(elt)?;
+                body.code.emit_u8(Opcode::Yield, YIELD_VALUE)?;
+                body.code.emit(Opcode::Pop)
+            })?;
+            body.exit_captured_comp_cells(captured_slots)?;
+            body.code.emit(Opcode::LoadNone)?;
+            body.code.emit(Opcode::ReturnValue)?;
+            Ok(body.finish())
+            // drop-lint: ignore drop bytecode::compiler::Compiler<'_, '_> — TODO: triage refcount finding.
+        })?;
+        self.compile_expr(&generators[0].iter)?;
+        self.code.emit(Opcode::GetIter)?;
+        self.code.emit_u8(Opcode::CallFunction, 1)
+    }
+
     /// Compiles a list comprehension: `[elt for target in iter if cond...]`
     ///
     /// Bytecode structure:
@@ -3099,7 +3422,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             .expect("list comp: BuildList kept us live, stack_depth must be Some");
         self.enter_captured_comp_cells(captured_slots, elt.position)?;
 
-        self.compile_comprehension_generators(generators, 0, |compiler| {
+        self.compile_comprehension_generators(generators, 0, false, |compiler| {
             compiler.compile_expr(elt)?;
             if compiler.code.is_dead() {
                 return Ok(());
@@ -3130,7 +3453,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             .expect("set comp: BuildSet kept us live, stack_depth must be Some");
         self.enter_captured_comp_cells(captured_slots, elt.position)?;
 
-        self.compile_comprehension_generators(generators, 0, |compiler| {
+        self.compile_comprehension_generators(generators, 0, false, |compiler| {
             compiler.compile_expr(elt)?;
             if compiler.code.is_dead() {
                 return Ok(());
@@ -3162,7 +3485,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             .expect("dict comp: BuildDict kept us live, stack_depth must be Some");
         self.enter_captured_comp_cells(captured_slots, key.position)?;
 
-        self.compile_comprehension_generators(generators, 0, |compiler| {
+        self.compile_comprehension_generators(generators, 0, false, |compiler| {
             compiler.compile_expr(key)?;
             compiler.compile_expr(value)?;
             if compiler.code.is_dead() {
@@ -3249,7 +3572,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
     ///    did with the dedicated-region scheme).
     /// 5. Either recurse for the next generator, or call `body_fn` at the
     ///    innermost level (which emits the element expression and
-    ///    `LIST_APPEND` / `SET_ADD` / `DICT_SET_ITEM`).
+    ///    `LIST_APPEND` / `SET_ADD` / `DICT_SET_ITEM` / `YIELD`).
     /// 6. Per-iteration `POP` for each comp-var leaf produced by this
     ///    generator's target, restoring the loop-start stack shape.
     /// 7. Jump back to loop start.
@@ -3257,18 +3580,19 @@ impl<'a, 'i> Compiler<'a, 'i> {
         &mut self,
         generators: &[Comprehension],
         index: usize,
+        iterator_ready: bool,
         body_fn: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
         let generator = &generators[index];
 
-        // Compile iterator expression
-        self.compile_expr(&generator.iter)?;
-        self.code.emit(Opcode::GetIter)?;
+        if !iterator_ready {
+            self.compile_expr(&generator.iter)?;
+            self.code.emit(Opcode::GetIter)?;
+        }
 
         // Loop start
         let loop_start = self.code.current_jump_target();
 
-        // FOR_ITER: pushes value, or pops iter and jumps to end on exhaustion.
         let end_jump = self.code.emit_jump(Opcode::ForIter)?;
 
         // Unpack target and record each leaf's active storage.
@@ -3282,13 +3606,13 @@ impl<'a, 'i> Compiler<'a, 'i> {
         // (both are `loop_start + K`).
         let mut filter_skip_jumps = Vec::with_capacity(generator.ifs.len());
         for cond in &generator.ifs {
-            self.compile_expr(cond)?;
+            self.compile_expr_result(cond, ExprResult::Truth)?;
             filter_skip_jumps.push(self.code.emit_jump(Opcode::JumpIfFalse)?);
         }
 
         // Recurse or emit body.
         if index + 1 < generators.len() {
-            self.compile_comprehension_generators(generators, index + 1, body_fn)?;
+            self.compile_comprehension_generators(generators, index + 1, false, body_fn)?;
         } else {
             body_fn(self)?;
         }
@@ -3299,7 +3623,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
         for jmp in filter_skip_jumps {
             self.code.patch_jump(jmp)?;
         }
-        for _ in 0..comp_var_slots.len() {
+        for _ in &comp_var_slots {
             self.code.emit(Opcode::Pop)?;
         }
 
@@ -3309,8 +3633,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
         // Comp vars are out of scope after the loop body. Sibling
         // comprehensions may reuse these slot IDs.
-        for slot in &comp_var_slots {
-            self.comp_slots[usize::from(*slot)] = None;
+        for slot in comp_var_slots.into_iter().flatten() {
+            self.comp_slots[usize::from(slot)] = None;
         }
 
         Ok(())
@@ -3321,11 +3645,13 @@ impl<'a, 'i> Compiler<'a, 'i> {
     /// At entry, `FOR_ITER` has pushed the iter's value at TOS. This emits
     /// `UNPACK_SEQUENCE` / `UNPACK_EX` / `LIFT_TO_TOP` as needed (nested
     /// tuples force `LIFT_TO_TOP` to bring sub-iterables to TOS for
-    /// further unpacking) and records each leaf's active storage.
+    /// further unpacking) and records each leaf's active storage. Leaves bind
+    /// in source order, so an attribute or subscript store reads the names
+    /// bound before it, as in CPython; its value stays on the stack too.
     ///
-    /// Returns the slot IDs for this target's leaves so the caller can
-    /// emit a matching `POP` per leaf for per-iteration cleanup.
-    fn compile_comp_target_unpack(&mut self, target: &UnpackTarget) -> Result<Vec<u16>, CompileError> {
+    /// Returns the slot ID of each leaf, `None` for a store, so the caller
+    /// can emit a matching `POP` per leaf for per-iteration cleanup.
+    fn compile_comp_target_unpack(&mut self, target: &UnpackTarget) -> Result<Vec<Option<u16>>, CompileError> {
         // `FOR_ITER` just pushed; current depth's TOS index is the value's
         // operand-stack offset, which is also the offset of the first leaf
         // produced by this unpack.
@@ -3346,9 +3672,6 @@ impl<'a, 'i> Compiler<'a, 'i> {
         // All items should be Leafs now. Record offsets in order.
         let mut slot_ids = Vec::with_capacity(sim.len());
         for (i, item) in sim.into_iter().enumerate() {
-            let SimItem::Leaf(slot) = item else {
-                unreachable!("process_unpack_sim left a Pending on the sim");
-            };
             let i_u16 = u16::try_from(i).expect("comp-var index bounded by u8 unpack count");
             let offset = base_offset.checked_add(i_u16).ok_or_else(|| {
                 CompileError::new(
@@ -3362,6 +3685,22 @@ impl<'a, 'i> Compiler<'a, 'i> {
                     target_position(target),
                 )
             })?;
+            let slot = match item {
+                SimItem::Leaf(slot) => slot,
+                SimItem::Attr(object, attr, position) => {
+                    self.code.emit_load_local(value_offset)?;
+                    self.emit_attr_store(object, attr, position)?;
+                    slot_ids.push(None);
+                    continue;
+                }
+                SimItem::Subscript(container, index, position) => {
+                    self.code.emit_load_local(value_offset)?;
+                    self.emit_subscript_store(container, index, position)?;
+                    slot_ids.push(None);
+                    continue;
+                }
+                SimItem::Pending(_) => unreachable!("process_unpack_sim left a Pending on the sim"),
+            };
             let slot_idx = usize::from(slot);
             if slot_idx >= self.comp_slots.len() {
                 self.comp_slots.resize(slot_idx + 1, None);
@@ -3374,14 +3713,14 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 }
                 Some(CompSlot::Value(_)) | None => Some(CompSlot::Value(value_offset)),
             };
-            slot_ids.push(slot);
+            slot_ids.push(Some(slot));
         }
 
         Ok(slot_ids)
     }
 
     /// Drives one step of the unpack simulation: takes the topmost `Pending`
-    /// off `sim` and either marks it `Leaf` (for `Name`/`Starred`) or emits
+    /// off `sim` and either marks it a leaf (for a name, attribute or subscript) or emits
     /// `UNPACK_SEQUENCE`/`UNPACK_EX` and recursively processes sub-targets,
     /// using `LIFT_TO_TOP` to bring each sub-target to TOS before recursion.
     ///
@@ -3389,7 +3728,9 @@ impl<'a, 'i> Compiler<'a, 'i> {
     fn process_unpack_sim(&mut self, sim: &mut Vec<SimItem<'_>>) -> Result<(), CompileError> {
         let target = match sim.pop() {
             Some(SimItem::Pending(t)) => t,
-            Some(SimItem::Leaf(_)) => unreachable!("process_unpack_sim called with Leaf at TOS"),
+            Some(SimItem::Leaf(_) | SimItem::Attr(..) | SimItem::Subscript(..)) => {
+                unreachable!("process_unpack_sim called with Leaf at TOS")
+            }
             None => unreachable!("process_unpack_sim called on empty sim"),
         };
 
@@ -3401,14 +3742,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 sim.push(SimItem::Pending(inner));
                 self.process_unpack_sim(sim)?;
             }
-            // `prepare` rejects these in a comprehension target, where a leaf
-            // has to be a comp-var slot rather than a store to an object.
-            UnpackTarget::Attr { position, .. } | UnpackTarget::Subscript { position, .. } => {
-                return Err(CompileError::new(
-                    "internal error: comprehension target must be a name",
-                    *position,
-                ));
-            }
+            UnpackTarget::Attr { object, attr, position } => sim.push(SimItem::Attr(object, *attr, *position)),
+            UnpackTarget::Subscript {
+                container,
+                index,
+                position,
+            } => sim.push(SimItem::Subscript(container, index, *position)),
             UnpackTarget::Tuple { targets, position } => {
                 // Pick UNPACK_EX vs UNPACK_SEQUENCE based on whether a starred
                 // sub-target is present (same logic as the regular assignment
@@ -3473,7 +3812,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 // captured value is stored like any other target.
                 self.compile_unpack_target(inner)?;
             }
-            UnpackTarget::Attr { object, attr, position } => self.emit_attr_store(object, attr, *position)?,
+            UnpackTarget::Attr { object, attr, position } => self.emit_attr_store(object, *attr, *position)?,
             UnpackTarget::Subscript {
                 container,
                 index,
@@ -3525,7 +3864,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 object,
                 attr,
                 target_position,
-            } => self.emit_attr_store(object, attr, *target_position)?,
+            } => self.emit_attr_store(object, *attr, *target_position)?,
             AssignTarget::Unpack {
                 targets,
                 targets_position,
@@ -3560,11 +3899,10 @@ impl<'a, 'i> Compiler<'a, 'i> {
     fn emit_attr_store(
         &mut self,
         object: &ExprLoc,
-        attr: &EitherStr,
+        attr: StringId,
         target_position: CodeRange,
     ) -> Result<(), CompileError> {
-        let name_id = attr.string_id().expect("attribute name in AST must be interned");
-        let name_idx = self.code.name(name_id, target_position)?;
+        let name_idx = self.code.name(attr, target_position)?;
         self.compile_expr(object)?;
         self.code.set_location(target_position, None);
         self.code.emit_u16(Opcode::StoreAttr, name_idx)?;
@@ -3606,14 +3944,12 @@ impl<'a, 'i> Compiler<'a, 'i> {
         // Without annotations, compile the ordinary `AssertionError` path.
 
         // Compile test
-        self.compile_expr(test)?;
+        self.compile_expr_result(test, ExprResult::Truth)?;
         // Jump over raise if truthy
         let skip_jump = self.code.emit_jump(Opcode::JumpIfTrue)?;
 
         // Raise AssertionError
-        let exc_idx = self
-            .code
-            .add_const(Value::Builtin(Builtins::ExcType(ExcType::AssertionError)))?;
+        let exc_idx = self.code.add_const(Value::from(Type::AssertionError))?;
         self.code.emit_u16(Opcode::LoadConst, exc_idx)?;
 
         if let Some(msg_expr) = msg {
@@ -3632,8 +3968,8 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
     /// Compiles an assert with Monty's introspected failure messages.
     ///
-    /// Bare asserts use fused opcodes. Explicit-message comparisons duplicate
-    /// operands so failures can format them without eagerly evaluating `msg`.
+    /// Retains operands for failure detail while comparison and truth testing can suspend.
+    /// Explicit messages are evaluated only after the test fails.
     fn compile_assert_with_message(&mut self, test: &ExprLoc, msg: Option<&ExprLoc>) -> Result<(), CompileError> {
         if let Expr::CmpOp { left, op, right } = &test.expr {
             self.compile_expr(left)?;
@@ -3643,7 +3979,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
             if let Some(msg_expr) = msg {
                 self.code.emit(Opcode::Dup2)?;
                 self.code.emit(cmp_operator_to_opcode(*op))?;
-                let pass = self.code.emit_jump(Opcode::JumpIfTrue)?;
+                let pass = self.code.emit_truth_jump(Opcode::JumpIfTrue)?;
                 // Failure: [lhs, rhs] retained for the message.
                 self.compile_expr(msg_expr)?;
                 self.code.set_location(test.position, None);
@@ -3653,14 +3989,19 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit(Opcode::Pop)?;
                 self.code.emit(Opcode::Pop)?;
             } else {
-                self.code.emit_u8(Opcode::Assert, assert_flags(Some(*op)))?;
+                self.code.emit(Opcode::Dup2)?;
+                self.code.emit(cmp_operator_to_opcode(*op))?;
+                self.code.emit(Opcode::ToBool)?;
+                self.code
+                    .emit_u8(Opcode::Assert, assert_flags(Some(*op)) | ASSERT_CHECKED)?;
             }
         } else {
-            self.compile_expr(test)?;
+            self.compile_expr_result(test, ExprResult::ValueAndTruth)?;
             self.code.set_location(test.position, None);
             if let Some(msg_expr) = msg {
                 // Keep the falsy test value for the failure message.
-                let fail = self.code.emit_jump(Opcode::JumpIfFalseOrPop)?;
+                let fail = self.code.emit_jump(Opcode::JumpIfFalse)?;
+                self.code.emit(Opcode::Pop)?;
                 let end = self.code.emit_jump(Opcode::Jump)?;
                 self.code.patch_jump(fail)?;
                 self.compile_expr(msg_expr)?;
@@ -3668,7 +4009,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit_u8(Opcode::AssertFailed, assert_flags(None))?;
                 self.code.patch_jump(end)?;
             } else {
-                self.code.emit_u8(Opcode::Assert, assert_flags(None))?;
+                self.code.emit_u8(Opcode::Assert, ASSERT_CHECKED)?;
             }
         }
         Ok(())
@@ -3992,7 +4333,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
 
         self.code.emit(Opcode::WithExceptStart)?;
         // Stack: [ctx, exc, suppress]
-        let swallow_jump = self.code.emit_jump(Opcode::JumpIfTrue)?;
+        let swallow_jump = self.code.emit_truth_jump(Opcode::JumpIfTrue)?;
         // Falsy path: stack = [ctx, exc]. Drop both and re-raise.
         self.code.emit(Opcode::Pop)?;
         self.code.emit(Opcode::Pop)?;
@@ -4038,7 +4379,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 // stack across the check on both match and no-match paths.
                 self.compile_expr(exc_type)?;
                 self.code.emit(Opcode::CheckExcMatch)?;
-                Some(self.code.emit_jump(Opcode::JumpIfFalse)?)
+                Some(self.code.emit_truth_jump(Opcode::JumpIfFalse)?)
             } else {
                 // Bare `except:` (must be the last handler per Python rules).
                 None
@@ -4092,83 +4433,57 @@ impl<'a, 'i> Compiler<'a, 'i> {
         Ok(())
     }
 
-    /// Compiles deletion of a variable.
-    ///
-    /// At module level, `Local` scope emits `DeleteGlobal`
-    /// because module-level locals live in the globals array.
-    ///
-    /// Function-scope `Local` deletes are limited to the first 256 slots
-    /// because the only available opcode (`DeleteLocal`) takes a `u8`
-    /// operand; a wide variant has not been added because slot-255 deletes
-    /// are essentially unreachable in real code (each `except ... as e`
-    /// implicitly emits a delete on the bound name, but functions with 256+
-    /// locals plus an `except as` are exotic enough that we surface a
-    /// `SyntaxError` rather than introduce a new opcode just for this).
-    /// Compiles one `del` target.
-    ///
-    /// A name delete emits a load first: `DeleteLocal` and `DeleteCell`
-    /// overwrite unconditionally, and it is that load which raises the
-    /// `UnboundLocalError` CPython raises for a name that was never bound.
-    fn compile_delete_target(&mut self, target: &DeleteTarget) -> Result<(), CompileError> {
+    /// Compiles deletion of a name, item, attribute or group of targets.
+    fn compile_delete_target(&mut self, target: &UnpackTarget) -> Result<(), CompileError> {
         match target {
-            DeleteTarget::Name(ident) => {
-                // `DeleteName` and `DeleteGlobal` raise for themselves; only the
-                // two that overwrite unconditionally need the guarding load.
-                let needs_guard = match ident.scope {
-                    NameScope::Local => !self.is_module_scope,
-                    NameScope::Cell => true,
-                    NameScope::Global | NameScope::CompVar | NameScope::Name => false,
-                };
-                if needs_guard {
-                    self.compile_name(ident)?;
-                    self.code.set_location(ident.position, None);
-                    self.code.emit(Opcode::Pop)?;
-                }
-                self.code.set_location(ident.position, None);
-                self.compile_delete(ident)?;
+            UnpackTarget::Name(name) => {
+                self.code.set_location(name.position, None);
+                self.compile_delete(name)?;
             }
-            DeleteTarget::Attr { object, attr, position } => {
-                let Some(name_id) = attr.string_id() else {
-                    return Err(CompileError::new(
-                        "internal error: attribute name in AST must be interned",
-                        *position,
-                    ));
-                };
-                let name_idx = self.code.name(name_id, *position)?;
-                self.compile_expr(object)?;
-                self.code.set_location(*position, None);
-                self.code.emit_u16(Opcode::DeleteAttr, name_idx)?;
-            }
-            DeleteTarget::Subscript {
-                object,
+            UnpackTarget::Subscript {
+                container,
                 index,
                 position,
             } => {
-                self.compile_expr(object)?;
+                self.compile_expr(container)?;
                 self.compile_expr(index)?;
                 self.code.set_location(*position, None);
                 self.code.emit(Opcode::DeleteSubscr)?;
             }
+            UnpackTarget::Attr { object, attr, position } => {
+                self.compile_expr(object)?;
+                self.code.set_location(*position, None);
+                let name_const = self.code.add_const(Value::InternString(*attr))?;
+                self.code.emit_u16(Opcode::LoadConst, name_const)?;
+                self.code
+                    .emit_call_builtin_function(BuiltinsFunctions::Delattr as u8, 2)?;
+                self.code.emit(Opcode::Pop)?;
+            }
+            UnpackTarget::Tuple { targets, .. } => {
+                for target in targets {
+                    self.compile_delete_target(target)?;
+                }
+            }
+            UnpackTarget::Starred(_) => unreachable!("starred deletion targets are rejected by the parser"),
         }
         Ok(())
     }
 
+    /// Unbinds a name in its resolved scope.
     fn compile_delete(&mut self, target: &Identifier) -> Result<(), CompileError> {
         let slot = target.namespace_id().as_u16();
         match target.scope {
             NameScope::Local => {
                 if self.is_module_scope {
                     self.code.emit_u16(Opcode::DeleteGlobal, slot)?;
-                } else if let Ok(s) = u8::try_from(slot) {
-                    self.code.emit_u8(Opcode::DeleteLocal, s)?;
                 } else {
-                    return Err(CompileError::new(
-                        format!(
-                            "cannot delete local variable in function with more than {} locals (slot {slot})",
-                            u16::from(u8::MAX) + 1,
-                        ),
-                        target.position,
-                    ));
+                    self.code.register_local_name(slot, target.name_id);
+                    match u8::try_from(slot) {
+                        Ok(slot) if !self.is_class_scope => self.code.emit_u8(Opcode::DeleteLocal, slot)?,
+                        _ => self
+                            .code
+                            .emit_u16_u8(Opcode::DeleteLocalW, slot, u8::from(self.is_class_scope))?,
+                    }
                 }
             }
             NameScope::Global if self.flags.globals_by_name => {
@@ -4182,8 +4497,7 @@ impl<'a, 'i> Compiler<'a, 'i> {
                 self.code.emit_name_op(Opcode::DeleteName, slot, target.name_id, 0)?;
             }
             NameScope::Cell => {
-                // unbind the cell (CPython's DELETE_DEREF) so a captured
-                // `except ... as` target reads as unbound after cleanup
+                self.code.register_local_name(slot, target.name_id);
                 self.code.emit_u16(Opcode::DeleteCell, slot)?;
             }
             NameScope::CompVar => unreachable!("no syntax exists to `del` a comprehension variable"),
@@ -4251,6 +4565,7 @@ impl CompileError {
             frame: None,
             snippet_frame: Some(Box::new(frame)),
             hide_caret: true,
+            user_type: None,
         })
     }
 
@@ -4309,28 +4624,28 @@ fn operator_to_opcode(op: &Operator) -> Opcode {
 
 /// Maps an `Operator` to its in-place (augmented assignment) `Opcode`.
 ///
-/// Returns `None` for `MatMult`: ordinary `@` supports user slots, but `@=` is
-/// still rejected. Returns `Some(opcode)` for all other valid augmented assignment operators.
+/// `@=` compiles to `BinaryMatMul`: no native type implements `@`, and user
+/// in-place dunders are not dispatched, so it is always the binary operator.
 ///
 /// # Panics
 ///
 /// Panics if called with `And` or `Or` operators, which cannot be used in augmented
 /// assignments (this would be a parser bug).
-fn operator_to_inplace_opcode(op: &Operator) -> Option<Opcode> {
+fn operator_to_inplace_opcode(op: &Operator) -> Opcode {
     match op {
-        Operator::Add => Some(Opcode::InplaceAdd),
-        Operator::Sub => Some(Opcode::InplaceSub),
-        Operator::Mult => Some(Opcode::InplaceMul),
-        Operator::Div => Some(Opcode::InplaceDiv),
-        Operator::FloorDiv => Some(Opcode::InplaceFloorDiv),
-        Operator::Mod => Some(Opcode::InplaceMod),
-        Operator::Pow => Some(Opcode::InplacePow),
-        Operator::BitAnd => Some(Opcode::InplaceAnd),
-        Operator::BitOr => Some(Opcode::InplaceOr),
-        Operator::BitXor => Some(Opcode::InplaceXor),
-        Operator::LShift => Some(Opcode::InplaceLShift),
-        Operator::RShift => Some(Opcode::InplaceRShift),
-        Operator::MatMult => None,
+        Operator::Add => Opcode::InplaceAdd,
+        Operator::Sub => Opcode::InplaceSub,
+        Operator::Mult => Opcode::InplaceMul,
+        Operator::Div => Opcode::InplaceDiv,
+        Operator::FloorDiv => Opcode::InplaceFloorDiv,
+        Operator::Mod => Opcode::InplaceMod,
+        Operator::Pow => Opcode::InplacePow,
+        Operator::BitAnd => Opcode::InplaceAnd,
+        Operator::BitOr => Opcode::InplaceOr,
+        Operator::BitXor => Opcode::InplaceXor,
+        Operator::LShift => Opcode::InplaceLShift,
+        Operator::RShift => Opcode::InplaceRShift,
+        Operator::MatMult => Opcode::BinaryMatMul,
         Operator::And | Operator::Or => {
             unreachable!("And/Or operators cannot be used in augmented assignment")
         }

@@ -372,19 +372,12 @@ export interface OsPolicy {
  * ## `"github"`
  */
 export type TypeCheckFormat =
-  | 'full'
-  | 'concise'
-  | 'azure'
-  | 'json'
-  | 'json-lines'
-  | 'rdjson'
-  | 'pylint'
-  | 'gitlab'
-  | 'github'
+  'full' | 'concise' | 'azure' | 'json' | 'json-lines' | 'rdjson' | 'pylint' | 'gitlab' | 'github'
 export interface ConfigureRequest {
   scriptName: string
   limits?: ResourceLimits
   typeCheck: boolean
+  importPrelude: boolean
   typeCheckStubs?: string
   assertMessageAnnotations?: number
   typeCheckFormat: TypeCheckFormat

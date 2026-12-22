@@ -3,6 +3,9 @@ use std::{fs, path::Path};
 fn main() {
     pyo3_build_config::add_libpython_rpath_link_args();
     check_interpreter_version();
+    if let Some(executable) = pyo3_build_config::get().executable() {
+        println!("cargo:rustc-env=MONTY_TEST_PYTHON={executable}");
+    }
 }
 
 /// Warns when pyo3 resolved an interpreter other than the one the workspace

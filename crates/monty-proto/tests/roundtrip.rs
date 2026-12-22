@@ -448,11 +448,43 @@ fn exceptions_round_trip_with_traceback() {
     assert_eq!(back.to_string(), exc.to_string());
 }
 
+/// The class a sandbox exception was raised from crosses with it.
+#[test]
+fn exception_user_type_round_trips() {
+    let exc = MontyException::new(ExcType::ValueError, Some("why".to_owned())).with_user_type("Refused".to_owned());
+    let back = MontyException::try_from(pb::RaisedException::from(&exc)).unwrap();
+    assert_eq!(back.user_type(), Some("Refused"));
+    assert_eq!(back, exc);
+}
+
 #[test]
 fn exception_without_traceback_round_trips() {
     let exc = MontyException::new(ExcType::TypeError, None);
     let back = MontyException::try_from(pb::RaisedException::from(&exc)).unwrap();
     assert_eq!(back, exc);
+}
+
+/// A raised exception whose type a newer peer added decodes as `Exception`, its message led by the name.
+#[test]
+fn unknown_raised_exception_falls_back_to_exception() {
+    let back = MontyException::try_from(raised("statistics.FutureError", Some("boom"))).unwrap();
+    assert_eq!(back.exc_type(), ExcType::Exception);
+    assert_eq!(back.message(), Some("statistics.FutureError: boom"));
+
+    let back = MontyException::try_from(raised("statistics.FutureError", None)).unwrap();
+    assert_eq!(back.exc_type(), ExcType::Exception);
+    assert_eq!(back.message(), Some("statistics.FutureError"));
+}
+
+/// A wire exception with no traceback or payload.
+fn raised(exc_type: &str, message: Option<&str>) -> pb::RaisedException {
+    pb::RaisedException {
+        exc_type: exc_type.to_owned(),
+        message: message.map(ToOwned::to_owned),
+        traceback: vec![].into(),
+        data: None,
+        user_type: None,
+    }
 }
 
 /// Builds a wire `UnicodeDecodeError` whose payload fields a byzantine worker
@@ -844,21 +876,16 @@ fn name_lookup_results_convert() {
     };
     assert_eq!(exc.exc_type(), ExcType::KeyError);
     assert_eq!(exc.message(), Some("boom"));
-    // an error arm is validated like any exception crossing the wire
-    let bogus = pb::ResumeNameLookup {
+    // an error arm resolves its name like any exception crossing the wire
+    let unknown = pb::ResumeNameLookup {
         values: None,
-        kind: Some(pb::resume_name_lookup::Kind::Error(pb::RaisedException {
-            exc_type: "NotARealError".to_owned(),
-            message: None,
-            traceback: vec![].into(),
-            data: None,
-            user_type: None,
-        })),
+        kind: Some(pb::resume_name_lookup::Kind::Error(raised("NotARealError", None))),
     };
-    assert!(matches!(
-        NameLookupResult::try_from(bogus),
-        Err(ProtoConvertError::UnknownExcType(_))
-    ));
+    let NameLookupResult::Error(exc) = NameLookupResult::try_from(unknown).unwrap() else {
+        panic!("expected Error");
+    };
+    assert_eq!(exc.exc_type(), ExcType::Exception);
+    assert_eq!(exc.message(), Some("NotARealError"));
 }
 
 /// The arena is flat, so nesting is not bounded by prost's recursion limit:
@@ -884,8 +911,9 @@ fn deep_values_cross_the_wire() {
             cwd: "/work".to_owned(),
             async_functions: Vec::new().into(),
             stream_async_calls: false,
+            resolve_type_check_imports: false,
         })),
-        trace_parent: None,
+        traceparent: None,
     };
     let back = decode_frame::<pb::ClientRequest>(request.encode_to_vec().as_slice()).expect("deep feed decodes");
     let Some(pb::client_request::Kind::Feed(feed)) = back.kind else {
@@ -1149,7 +1177,7 @@ fn os_call_open_round_trips_all_modes() {
 
 #[test]
 fn os_call_create_exclusive_round_trips_modes_and_permissions() {
-    for mode in ["r", "rb", "w", "wb", "a", "ab"] {
+    for mode in ["r", "rb", "w", "wb", "a", "ab", "w+b"] {
         for permissions in [0, 0o600, 0o666] {
             assert_os_call_round_trip(OsFunctionCall::CreateExclusive(CreateExclusiveCallArgs {
                 path: "/mnt/new".into(),
@@ -1157,6 +1185,29 @@ fn os_call_create_exclusive_round_trips_modes_and_permissions() {
                 permissions,
             }));
         }
+    }
+}
+
+#[test]
+fn positional_writes_round_trip_and_reject_overflow() {
+    assert_os_call_round_trip(OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+        path: "/mnt/file".into(),
+        offset: 7,
+        data: b"abc".to_vec(),
+    }));
+    for (offset, data) in [(u64::MAX, vec![]), (i64::MAX as u64, vec![0])] {
+        let call = pb::os_call::Call::WriteBytesAt(pb::os_call::WriteBytesAt {
+            path: "/mnt/file".to_owned(),
+            offset,
+            data: data.into(),
+        });
+        assert!(matches!(
+            OsFunctionCall::try_from(call),
+            Err(ProtoConvertError::InvalidValue {
+                field: "WriteBytesAt.offset",
+                ..
+            })
+        ));
     }
 }
 
@@ -1258,10 +1309,30 @@ fn shutdown_event_round_trips() {
 fn a_stubs_ask_repeating_a_module_is_rejected() {
     let call = pb::os_call::Call::ImportStubs(pb::os_call::ImportStubs {
         modules: ["tools", "other", "tools"].map(str::to_owned).into_iter().collect(),
+        file: None,
     });
     assert_eq!(
         OsFunctionCall::try_from(call).unwrap_err().to_string(),
         "invalid value for ImportStubs.modules: module \"tools\" is asked about twice"
+    );
+}
+
+#[test]
+fn import_stubs_file_form_round_trips_and_cannot_mix_with_host_names() {
+    assert_os_call_round_trip(OsFunctionCall::ImportTypeFile(ImportArgs {
+        module: "pkg.helpers".to_owned(),
+        search_path: vec!["/mnt/pkg".to_owned()],
+    }));
+    let call = pb::os_call::Call::ImportStubs(pb::os_call::ImportStubs {
+        modules: ["tools".to_owned()].into_iter().collect(),
+        file: Some(pb::os_call::Import {
+            module: "pkg.helpers".to_owned(),
+            search_path: ["/mnt/pkg".to_owned()].into_iter().collect(),
+        }),
+    });
+    assert_eq!(
+        OsFunctionCall::try_from(call).unwrap_err().to_string(),
+        "invalid value for ImportStubs.file: file lookup requires a search path and no host module names"
     );
 }
 

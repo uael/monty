@@ -5,10 +5,12 @@
 
 mod abs;
 mod all;
-mod any;
+pub(crate) mod any;
+pub(crate) mod ascii;
 mod bin;
 mod callable;
 mod chr;
+mod delattr;
 mod divmod;
 mod enumerate;
 pub(crate) mod eval_exec;
@@ -21,7 +23,7 @@ mod hash;
 mod hex;
 mod id;
 pub(crate) mod isinstance;
-mod issubclass;
+pub(crate) mod issubclass;
 pub(crate) mod iter;
 mod len;
 mod locals;
@@ -29,6 +31,7 @@ pub(crate) mod map;
 pub(crate) mod min_max; // min and max share implementation
 pub(crate) use min_max::candidate_wins;
 pub(crate) mod next;
+pub(crate) mod object;
 pub(crate) mod object_setattr;
 mod oct;
 pub(crate) mod open;
@@ -41,7 +44,7 @@ mod round;
 mod setattr;
 mod sorted;
 mod sum;
-mod type_;
+pub(crate) mod type_;
 mod vars;
 pub(crate) mod zip;
 
@@ -50,24 +53,43 @@ use std::{fmt, fmt::Write, str::FromStr};
 use crate::{
     args::ArgValues,
     bytecode::{CallResult, VM},
-    exception_private::{ExcType, ExcTypeExt, RunResult},
-    modules::csv,
-    types::{BuiltinType, Type},
+    exception_private::{ExcType, RunResult},
+    types::{Type, exception_slots},
     value::Value,
 };
 
-/// Enumerates every interpreter-native Python builtins
+/// A builtin callable stored inline in a [`Value`]: a function or a native type.
 ///
-/// Uses strum derives for automatic `Display`, `FromStr`, and `AsRef<str>` implementations.
-/// All variants serialize to lowercase (e.g., `Print` -> "print").
+/// Dumps name the variants, so `Function` and `Type` are the persistence
+/// contract; [`DumpedBuiltins`] reads the shapes older builds wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(from = "DumpedBuiltins")]
 pub(crate) enum Builtins {
-    /// A builtin function like `print`, `len`, `type`, etc.
+    /// A builtin function like `print` or `len`.
     Function(BuiltinsFunctions),
-    /// An exception type constructor like `ValueError`, `TypeError`, etc.
+    /// A native type like `list`, `int` or `ValueError`, which is also its constructor.
+    Type(Type),
+}
+
+/// Every shape a stored [`Builtins`] has had: exception classes were a separate
+/// `ExcType` variant, and `type` was a builtin function, before both joined the
+/// native type table.
+#[derive(serde::Deserialize)]
+enum DumpedBuiltins {
+    Function(BuiltinsFunctions),
     ExcType(ExcType),
-    /// A type constructor like `list`, `dict`, `int`, etc.
-    Type(BuiltinType),
+    Type(Type),
+}
+
+impl From<DumpedBuiltins> for Builtins {
+    fn from(dumped: DumpedBuiltins) -> Self {
+        match dumped {
+            DumpedBuiltins::Function(BuiltinsFunctions::Type) => Self::Type(Type::Type),
+            DumpedBuiltins::Function(function) => Self::Function(function),
+            DumpedBuiltins::ExcType(exc) => Self::Type(Type::from(exc)),
+            DumpedBuiltins::Type(ty) => Self::Type(ty),
+        }
+    }
 }
 
 impl Builtins {
@@ -89,28 +111,23 @@ impl Builtins {
     pub fn call(self, vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
         match self {
             Self::Function(b) => b.call(vm, args),
-            Self::ExcType(exc) => exc.call(vm, args).map(CallResult::Value),
-            // `DictReader(f)` on an unread file yields the read that loads it.
-            Self::Type(BuiltinType::CsvDictReader) => csv::dict_reader_call(vm, args),
-            Self::Type(t) => Type::from(t).call(vm, args),
+            Self::Type(t) => t.call(vm, args),
         }
     }
 
     /// Whether this builtin reads its first argument whole, given the count of
     /// its positional arguments. A generator there fills a list on the VM's
-    /// own loop first, and the builtin runs on the list.
+    /// own loop first, and the builtin runs on the list; see [`FILL_SOURCE`].
     ///
-    /// `any()`, `all()` and `next()` read a generator one value at a time
-    /// instead; see [`Reader`](crate::types::generator::Reader).
+    /// The constructors of `list`, `tuple`, `set`, `frozenset` and `dict` read
+    /// any iterable that cannot be read at once in a frozen frame of their own,
+    /// and `any()`, `all()` and `next()` read a generator one value at a time.
     pub(crate) fn reads_whole(self, pos_count: usize) -> bool {
         match self {
             Self::Function(BuiltinsFunctions::Sum | BuiltinsFunctions::Sorted | BuiltinsFunctions::Enumerate) => {
                 pos_count > 0
             }
             Self::Function(BuiltinsFunctions::Min | BuiltinsFunctions::Max) => pos_count == 1,
-            Self::Type(
-                BuiltinType::List | BuiltinType::Tuple | BuiltinType::Set | BuiltinType::FrozenSet | BuiltinType::Dict,
-            ) => pos_count > 0,
             _ => false,
         }
     }
@@ -119,8 +136,10 @@ impl Builtins {
     pub fn py_repr_fmt<W: Write>(self, f: &mut W) -> fmt::Result {
         match self {
             Self::Function(b) => write!(f, "<built-in function {b}>"),
-            Self::ExcType(e) => write!(f, "<class '{e}'>"),
-            Self::Type(t) => write!(f, "<class '{t}'>"),
+            Self::Type(t) => match t.module() {
+                Some(module) => write!(f, "<class '{module}.{t}'>"),
+                None => write!(f, "<class '{t}'>"),
+            },
         }
     }
 
@@ -128,7 +147,6 @@ impl Builtins {
     pub fn py_type(self) -> Type {
         match self {
             Self::Function(_) => Type::BuiltinFunction,
-            Self::ExcType(_) => Type::Type,
             Self::Type(_) => Type::Type,
         }
     }
@@ -137,15 +155,14 @@ impl Builtins {
 impl FromStr for Builtins {
     type Err = ();
 
+    /// Resolves a name in the builtins namespace. Types win over functions so
+    /// `type` is the type object; `BuiltinsFunctions::Type` survives only as the
+    /// bytecode operand class bodies call.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Priority: BuiltinsFunctions > ExcType > Type
-        // Only matches names that are true Python builtins (accessible without imports).
-        if let Ok(b) = BuiltinsFunctions::from_str(s) {
+        if let Some(t) = Type::from_builtin_name(s) {
+            Ok(Self::Type(t))
+        } else if let Ok(b) = BuiltinsFunctions::from_str(s) {
             Ok(Self::Function(b))
-        } else if let Ok(exc) = ExcType::from_str(s) {
-            Ok(Self::ExcType(exc))
-        } else if let Some(t) = Type::from_builtin_name(s) {
-            Ok(Self::Type(t.try_into().expect("builtin names have static types")))
         } else {
             Err(())
         }
@@ -153,6 +170,15 @@ impl FromStr for Builtins {
 }
 
 pub use monty_types::BuiltinsFunctions;
+
+/// Fills `out` with what `generator` gives, on the VM's own loop, so a call to the
+/// host in the generator's body suspends the run. An instruction or a builtin that
+/// reads a generator whole runs on the filled list; see [`Builtins::reads_whole`].
+pub(crate) const FILL_SOURCE: &str = r"
+def __monty_fill(generator, out):
+    for item in generator:
+        out.append(item)
+";
 pub(crate) use type_::type_of_ref;
 
 pub(crate) trait BuiltinsFunctionsExt: Sized {
@@ -163,30 +189,30 @@ impl BuiltinsFunctionsExt for BuiltinsFunctions {
     fn call(self, vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
         let r = match self {
             Self::Abs => abs::builtin_abs(vm, args),
-            // `all()`, `any()` and `next()` read a generator on the VM's own loop.
             Self::All => return all::builtin_all(vm, args),
             Self::Any => return any::builtin_any(vm, args),
+            Self::Ascii => ascii::builtin_ascii(vm, args),
             Self::Bin => bin::builtin_bin(vm, args),
             Self::Callable => callable::builtin_callable(vm, args),
             Self::Chr => chr::builtin_chr(vm, args),
             Self::Divmod => divmod::builtin_divmod(vm, args),
             Self::Enumerate => enumerate::builtin_enumerate(vm, args),
-            // `filter()`, `map()`, `min()`, `max()`, `sorted()` and `zip()` call back on the VM's own loop.
             Self::Filter => return filter::builtin_filter(vm, args),
+            Self::Map => return map::builtin_map(vm, args),
             Self::Format => format::builtin_format(vm, args),
             // `getattr()` / `hasattr()` may suspend a lazy host attribute lookup.
             Self::Getattr => return getattr::builtin_getattr(vm, args),
             Self::Hasattr => return hasattr::builtin_hasattr(vm, args),
             Self::Globals => globals::builtin_globals(vm, args),
             Self::Vars => vars::builtin_vars(vm, args),
+            Self::BaseExceptionInit => exception_slots::base_exception_init(vm, args),
             Self::Hash => hash::builtin_hash(vm, args),
             Self::Hex => hex::builtin_hex(vm, args),
             Self::Id => id::builtin_id(vm, args),
             Self::Isinstance => isinstance::builtin_isinstance(vm, args),
             Self::Issubclass => issubclass::builtin_issubclass(vm, args),
             Self::Compile => eval_exec::builtin_compile(vm, args),
-            Self::Len => len::builtin_len(vm, args),
-            Self::Map => return map::builtin_map(vm, args),
+            Self::Len => return len::builtin_len(vm, args),
             Self::Max => return min_max::builtin_max(vm, args),
             Self::Min => return min_max::builtin_min(vm, args),
             // `next()` on an unread file yields the read that loads it.
@@ -200,11 +226,16 @@ impl BuiltinsFunctionsExt for BuiltinsFunctions {
             Self::Repr => repr::builtin_repr(vm, args),
             Self::Reversed => reversed::builtin_reversed(vm, args),
             Self::Round => round::builtin_round(vm, args),
-            Self::Setattr => setattr::builtin_setattr(vm, args),
-            Self::ObjectSetattr => object_setattr::builtin_object_setattr(vm, args),
+            Self::Delattr => return delattr::builtin_delattr(vm, args),
+            Self::Setattr => return setattr::builtin_setattr(vm, args),
+            Self::ObjectSetattr => return object_setattr::builtin_object_setattr(vm, args),
+            Self::ObjectNew => object::builtin_object_new(vm, args),
+            Self::ObjectInit => object::builtin_object_init(vm, args),
+            Self::ObjectInitSubclass => object::builtin_object_init_subclass(vm, args),
+            Self::TypeMro => type_::builtin_type_mro(vm, args),
             Self::Sorted => return sorted::builtin_sorted(vm, args),
             Self::Sum => sum::builtin_sum(vm, args),
-            Self::Type => type_::builtin_type(vm, args),
+            Self::Type => return type_::builtin_type(vm, args),
             Self::Zip => return zip::builtin_zip(vm, args),
             // `eval()` / `exec()` push the compiled snippet's frame.
             Self::Eval => return eval_exec::builtin_eval(vm, args),

@@ -1,15 +1,12 @@
-#[cfg(test)]
-use strum::IntoEnumIterator;
-
 use crate::{
-    args::{ArgExprs, Signature},
+    args::{ArgExprs, Kwarg, Signature},
     builtins::Builtins,
     fstring::FStringPart,
     intern::{BytesId, LongIntId, StringId},
     namespace::NamespaceId,
-    parse::{CodeRange, ParseNode, ParsedSignature, Try},
+    parse::{CodeRange, ParsedSignature, Try},
     tstring::ParsedTemplate,
-    value::{EitherStr, Marker},
+    value::Marker,
 };
 
 /// Indicates which namespace a variable reference belongs to.
@@ -115,7 +112,7 @@ impl Identifier {
 pub struct Submodule {
     /// The attribute name (`b`).
     pub name: StringId,
-    /// The path through this component (`a.b`).
+    /// The path through this component (`a.b`); in a relative import it keeps the dots (`..a`).
     pub path: StringId,
 }
 
@@ -211,7 +208,7 @@ pub enum Expr {
     /// like `a.b.c.method()`.
     AttrCall {
         object: Box<ExprLoc>,
-        attr: EitherStr,
+        attr: StringId,
         /// same as above for Box
         args: Box<ArgExprs>,
     },
@@ -231,7 +228,7 @@ pub enum Expr {
     /// special attribute handling. Supports chained attribute access.
     AttrGet {
         object: Box<ExprLoc>,
-        attr: EitherStr,
+        attr: StringId,
     },
     Op {
         left: Box<ExprLoc>,
@@ -301,22 +298,13 @@ pub enum Expr {
     UnaryInvert(Box<ExprLoc>),
     /// Await expression - suspends execution until the awaited value resolves.
     ///
-    /// Can await a coroutine, an `ExternalFuture` or a `GatherFuture`.
+    /// Can await coroutines, objects with `__await__`, and the futures `asyncio` returns.
     /// Raises `TypeError` for non-awaitable values.
     /// Unlike standard Python, `await` is allowed at module level (like Jupyter notebooks).
     Await(Box<ExprLoc>),
-    /// `yield` / `yield value`: suspends the enclosing generator, handing the
-    /// value to whoever resumed it.
-    ///
-    /// It is an expression, not a statement: it evaluates to the value the
-    /// next `send()` passes in, or `None` for a plain `next()`. `yield` with
-    /// no value yields `None`.
-    Yield(Option<Box<ExprLoc>>),
-    /// `yield from iterable`: hands the enclosing generator's turn to another
-    /// iterator until that one is done, then evaluates to what it returned.
-    ///
-    /// Every value the inner one yields passes straight out, and every value
-    /// sent in passes straight back, so the two generators read as one.
+    /// `yield value`: suspends the enclosing generator; evaluates to the value sent on resume.
+    Yield(Box<ExprLoc>),
+    /// `yield from iterable`: delegates to an iterator; evaluates to its `StopIteration` value.
     YieldFrom(Box<ExprLoc>),
     /// F-string expression containing literal and interpolated parts.
     ///
@@ -381,31 +369,14 @@ pub enum Expr {
     LambdaRaw {
         /// The interned `<lambda>` name ID.
         name_id: StringId,
+        /// What precedes `<lambda>` in the `__qualname__`; `None` when it is just `<lambda>`.
+        qualname_prefix: Option<StringId>,
         /// The parsed lambda signature (parameters and defaults).
         signature: ParsedSignature,
         /// The lambda body expression (not yet prepared).
         body: Box<ExprLoc>,
-    },
-    /// Raw generator expression from the parser, before preparation.
-    ///
-    /// A generator expression is an implicit generator function that the
-    /// parser writes out: the loops and filters become `for` and `if`
-    /// statements around a `yield` of the element, and the outermost
-    /// iterable becomes the one parameter. The call that makes the
-    /// generator is an [`Self::IndirectCall`] the parser wraps this in, so
-    /// the outermost iterable is read where the expression is written and
-    /// everything after it is read one element at a time.
-    ///
-    /// The prepare phase turns this into [`Self::Lambda`], because a prepared
-    /// generator expression is a prepared anonymous function and nothing
-    /// after prepare needs to tell the two apart.
-    GenExprRaw {
-        /// The interned `<genexpr>` name ID.
-        name_id: StringId,
-        /// The one parameter, `.0`, which no Python name can collide with.
-        signature: ParsedSignature,
-        /// The nested `for` and `if` statements, innermost a `yield`.
-        body: Vec<ParseNode>,
+        /// Whether the body contains `yield`, so calling the lambda creates a generator.
+        is_generator: bool,
     },
     /// Lambda expression: `lambda args: body` (prepared form).
     ///
@@ -430,20 +401,25 @@ pub enum Expr {
         target: Identifier,
         value: Box<ExprLoc>,
     },
+    /// A generator expression before its synthetic function scope is prepared.
+    GeneratorRaw {
+        name_id: StringId,
+        /// What precedes `<genexpr>` in the generator's `__qualname__`.
+        qualname_prefix: Option<StringId>,
+        elt: Box<ExprLoc>,
+        generators: Vec<Comprehension>,
+    },
+    /// A generator expression with a prepared child scope.
+    Generator(Box<PreparedGeneratorExpression>),
 }
 
-/// Target for tuple unpacking - a name, attribute, subscript, nested tuple or
-/// starred target.
+/// Target for unpacking or deletion: a name, attribute, subscript, nested group
+/// or starred target. Deletion allows empty groups but not starred targets.
 ///
 /// Supports recursive structures like `(a, b), c` or `a, (b, c)`.
 /// Also supports starred targets like `first, *rest = [1, 2, 3, 4]`.
-/// Used in assignment statements, for loop targets, and comprehension targets.
-///
-/// `Attr` and `Subscript` mirror the same-named [`AssignTarget`] variants and
-/// compile to the same stores, so `self.x, self.y = pair` behaves as the two
-/// single-target assignments would. Comprehension targets are the exception:
-/// their leaves live on the operand stack as comp-var slots, so only names
-/// reach that path (`prepare` rejects the rest).
+/// Comprehension targets only accept names at their leaves; other contexts
+/// can store to or delete attributes and subscripts.
 ///
 /// Their expressions are boxed: `Node::For` and `Node::With` embed a target
 /// inline, so an inline `ExprLoc` here would grow every `Node`.
@@ -464,10 +440,10 @@ pub enum UnpackTarget {
     Starred(Box<Self>),
     /// Attribute target: `obj.attr`.
     Attr {
-        /// Expression evaluating to the object whose attribute is being set.
+        /// Expression evaluating to the object whose attribute is being modified.
         object: Box<ExprLoc>,
         /// The attribute name.
-        attr: EitherStr,
+        attr: StringId,
         /// Position of the full attribute expression (for traceback carets).
         position: CodeRange,
     },
@@ -615,7 +591,7 @@ pub enum AssignTarget {
         /// Expression evaluating to the object whose attribute is being set.
         object: ExprLoc,
         /// The attribute name.
-        attr: EitherStr,
+        attr: StringId,
         /// Position of the full attribute expression (for traceback carets).
         target_position: CodeRange,
     },
@@ -625,35 +601,6 @@ pub enum AssignTarget {
         targets: Vec<UnpackTarget>,
         /// Source position covering all targets (for error caret placement).
         targets_position: CodeRange,
-    },
-}
-
-/// One target of a `del` statement.
-///
-/// `del` accepts the same shapes as an assignment except a starred name, and a
-/// parenthesized list is equivalent to listing the targets (`del (a, b)` is
-/// `del a, b`), so the parser flattens those away and this enum stays flat.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub enum DeleteTarget {
-    /// `del a` — unbinds the name, raising if it was never bound.
-    Name(Identifier),
-    /// `del obj.attr`
-    Attr {
-        /// Expression evaluating to the object whose attribute is removed.
-        object: ExprLoc,
-        /// The attribute name.
-        attr: EitherStr,
-        /// Position of the full attribute expression (for traceback carets).
-        position: CodeRange,
-    },
-    /// `del container[index]`
-    Subscript {
-        /// Expression evaluating to the container.
-        object: ExprLoc,
-        /// Expression evaluating to the index, key or slice.
-        index: ExprLoc,
-        /// Position of the full subscript expression (for traceback carets).
-        position: CodeRange,
     },
 }
 
@@ -669,6 +616,17 @@ pub struct Comprehension {
     pub iter: ExprLoc,
     /// Zero or more filter conditions (all must be truthy for the element to be included).
     pub ifs: Vec<ExprLoc>,
+}
+
+/// A generator expression's synthetic function and comprehension clauses.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PreparedGeneratorExpression {
+    /// Scope and closure layout; the compiler builds the body from the clauses below.
+    pub func_def: PreparedFunctionDef,
+    pub elt: ExprLoc,
+    /// Only the first `iter` is evaluated in the enclosing scope.
+    pub generators: Vec<Comprehension>,
+    pub captured_slots: Vec<u16>,
 }
 
 impl Expr {
@@ -734,6 +692,24 @@ pub enum Node<F> {
     /// No-op statement. Only present in parsed form, filtered out during prepare.
     Pass,
     Expr(ExprLoc),
+    /// Deletion targets, evaluated from left to right without unpacking a value.
+    Delete(Vec<UnpackTarget>),
+    /// PEP 695 `type X = <value>`.
+    ///
+    /// The value is *not* evaluated here: PEP 695 defers it until `__value__`
+    /// is read, which is what lets an alias mention itself
+    /// (`type Wire = ... | list[Wire] | ...`). It is therefore carried as a
+    /// synthetic zero-argument function riding the same `F` = Raw to Prepared
+    /// pipeline as [`Node::ClassDef`]'s body, and the alias object holds that
+    /// function. Type parameters are parsed and dropped; see
+    /// `limitations/typing.md`.
+    TypeAlias {
+        /// The alias name, bound in the enclosing scope and also the object's
+        /// `__name__`.
+        name: Identifier,
+        /// Thunk whose body is `return <value>`.
+        value: F,
+    },
     Return(Option<ExprLoc>),
     /// `raise exc from cause`; a bare `raise` has neither.
     Raise {
@@ -801,7 +777,7 @@ pub enum Node<F> {
     /// or a chained attribute access.
     AttrOpAssign {
         object: ExprLoc,
-        attr: EitherStr,
+        attr: StringId,
         op: Operator,
         value: ExprLoc,
         /// Position of the attribute expression (e.g., `point.x`) for traceback carets.
@@ -814,7 +790,7 @@ pub enum Node<F> {
     /// Supports chained attribute access on the left-hand side.
     AttrAssign {
         object: ExprLoc,
-        attr: EitherStr,
+        attr: StringId,
         target_position: CodeRange,
         value: ExprLoc,
     },
@@ -889,50 +865,28 @@ pub enum Node<F> {
     /// synthetic zero-argument function ([`body`](Self::ClassDef::body), riding
     /// the same `F` = Raw→Prepared pipeline as [`Node::FunctionDef`]) that
     /// executes the class statements top-to-bottom into its own scope, then
-    /// assembles the namespace and returns a `Class`. Methods are ordinary
-    /// `FunctionDef`s in that body (with `self` as the first parameter); class
-    /// variables are `Assign`s. Class decorators are supported (see
-    /// [`decorators`](Self::ClassDef::decorators)); inheritance, metaclasses and
-    /// decorators on a `def` — including `classmethod`/`staticmethod`/`property`
-    /// — are rejected at parse time. See `limitations/classes.md`.
+    /// assembles and returns the class namespace. The enclosing scope selects the
+    /// metaclass, constructs the class and applies its decorators.
     ClassDef {
         /// The class name identifier (resolved to an enclosing-scope slot at prepare time).
         name: Identifier,
+        /// The base classes to inherit from (may include `*unpack` items).
+        bases: Vec<SequenceItem>,
+        /// Keyword arguments passed to the class definition (e.g. `class Sub(Base, extra="val"):`).
+        keywords: Vec<Kwarg>,
         /// The synthetic class-body function: its body is the class statements
         /// in source order. Prepared and compiled exactly like a function; its
-        /// emitted code ends by building the namespace `Dict` and returning it.
+        /// emitted code ends by building the namespace `Dict` and returning the
+        /// `Class` object.
         body: F,
-        /// Top-level member names (methods + class vars) in source order.
-        /// Each is resolved to a class-body-local slot during prepare; the
-        /// compiler uses them to assemble the namespace dict.
+        /// Surviving class-body members in insertion order, filled by prepare.
+        /// The compiler uses their local slots to assemble the namespace dict.
         members: Vec<Identifier>,
-        /// Base classes in source order, evaluated in the enclosing scope as
-        /// CPython evaluates them: a base naming something the class body also
-        /// binds must resolve to the enclosing binding, not to the member.
-        bases: Vec<ExprLoc>,
         /// In source order; evaluated in the enclosing scope and applied
         /// bottom-up (`cls = deco(cls)`), like CPython.
         decorators: Vec<ExprLoc>,
         /// Source position of the `class` statement (for error reporting).
         position: CodeRange,
-    },
-    /// `del a, b.c, d[k]` — the targets are unbound left to right.
-    Delete(Vec<DeleteTarget>),
-    /// PEP 695 `type X = <value>`.
-    ///
-    /// The value is *not* evaluated here: PEP 695 defers it until `__value__`
-    /// is read, which is what lets an alias mention itself
-    /// (`type Wire = ... | list[Wire] | ...`). It is therefore carried as a
-    /// synthetic zero-argument function riding the same `F` = Raw to Prepared
-    /// pipeline as [`Node::ClassDef`]'s body, and the alias object holds that
-    /// function. Type parameters are parsed and dropped; see
-    /// `limitations/typing.md`.
-    TypeAlias {
-        /// The alias name, bound in the enclosing scope and also the object's
-        /// `__name__`.
-        name: Identifier,
-        /// Thunk whose body is `return <value>`.
-        value: F,
     },
     /// Global variable declaration. Only present in parsed form, consumed during prepare.
     ///
@@ -997,6 +951,7 @@ pub enum Node<F> {
     Import {
         /// The modules to import, each with a module name and binding target.
         names: Vec<ImportName>,
+        lazy: bool,
     },
     /// From-import statement (e.g., `from typing import TYPE_CHECKING`).
     ///
@@ -1010,8 +965,25 @@ pub enum Node<F> {
         /// The import_name is the name in the module, the binding is the local name
         /// (alias if provided, otherwise the import name) with resolved namespace slot.
         names: Vec<(StringId, Identifier)>,
+        lazy: bool,
         /// Source position for error reporting.
         position: CodeRange,
+    },
+    /// Wildcard import (`from m import *`), binding the names in `m.__all__`,
+    /// or every public name of `m` when it has none.
+    ///
+    /// The names are only known at runtime, so the compiler emits a loop that
+    /// binds each one by name; see `Opcode::ImportStar`. Only allowed at module
+    /// level: preparation rejects it in a function or class body.
+    ImportStar {
+        /// The top-level module to load (`a` for `from a.b import *`).
+        module_name: StringId,
+        /// The further components of a dotted module name, in order.
+        submodules: Vec<Submodule>,
+        /// Source position of the whole statement, for runtime errors.
+        position: CodeRange,
+        /// Position of the `*`, where CPython anchors the module-level `SyntaxError`.
+        star_position: CodeRange,
     },
 }
 
@@ -1067,15 +1039,22 @@ pub struct PreparedFunctionDef {
     pub default_exprs: Vec<ExprLoc>,
     /// Whether this is an async function (`async def`).
     ///
-    /// When true, calling this function hands back a coroutine instead of
+    /// When true, calling this function creates a coroutine instead of
     /// immediately pushing a frame.
     pub is_async: bool,
+    /// Whether the body yields: calling this function creates a `Generator` instead of
+    /// pushing a frame. Set from the parser's scope tracking, never inferred here.
+    pub is_generator: bool,
     /// The prepared `__annotate__(format)` of an annotated `def`, compiled as a
     /// nested function and recorded on the [`Function`](crate::function::Function).
     pub annotate: Option<Box<Self>>,
     /// Whether this is a synthesized `__annotate__`, named so in tracebacks
     /// whatever a class body binds it as (`__annotate_func__`).
     pub is_annotate: bool,
+    /// What precedes the name in the `__qualname__`; `None` when the qualname is the name.
+    pub qualname_prefix: Option<StringId>,
+    /// The cleaned docstring, `__doc__`.
+    pub doc: Option<StringId>,
 }
 
 /// Type alias for prepared AST nodes (output of prepare phase).
@@ -1119,11 +1098,14 @@ pub enum Operator {
     Or,
 }
 
-/// Defined separately since these operators always return a bool.
+/// Comparison, identity and membership operators. Rich comparisons may return
+/// arbitrary Python values; identity and membership always return a bool.
 ///
 /// The strum `serialize` attribute on each variant is the source-level symbol,
 /// and drives both `Display` and [`as_str`](Self::as_str).
+#[monty_macros::explicit_discriminants(checksum = 0xd46b_2244_bab2_8bcb)]
 #[repr(u8)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 #[derive(
     Clone,
     Copy,
@@ -1132,7 +1114,6 @@ pub enum Operator {
     serde::Serialize,
     serde::Deserialize,
     strum::Display,
-    strum::EnumIter,
     strum::FromRepr,
     strum::IntoStaticStr,
 )]
@@ -1173,39 +1154,4 @@ impl CmpOperator {
     pub const fn as_operand(self) -> u8 {
         self as u8
     }
-}
-
-/// Computes an FNV-1a hash over comparison-operator identities and serialization.
-#[cfg(test)]
-pub(crate) fn comparison_operators_fingerprint() -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-
-    fn update(hash: &mut u64, bytes: &[u8]) {
-        for byte in u32::try_from(bytes.len())
-            .expect("fingerprint field length fits u32")
-            .to_le_bytes()
-        {
-            *hash ^= u64::from(byte);
-            *hash = hash.wrapping_mul(PRIME);
-        }
-        for byte in bytes {
-            *hash ^= u64::from(*byte);
-            *hash = hash.wrapping_mul(PRIME);
-        }
-    }
-
-    let mut operators = CmpOperator::iter().collect::<Vec<_>>();
-    operators.sort_unstable_by_key(|operator| *operator as u8);
-    let mut hash = OFFSET_BASIS;
-    for operator in operators {
-        update(&mut hash, &[operator as u8]);
-        update(&mut hash, format!("{operator:?}").as_bytes());
-        update(&mut hash, operator.as_str().as_bytes());
-        update(
-            &mut hash,
-            &postcard::to_allocvec(&operator).expect("CmpOperator serialization cannot fail"),
-        );
-    }
-    hash
 }

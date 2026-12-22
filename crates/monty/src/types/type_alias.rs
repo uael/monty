@@ -9,8 +9,8 @@ use crate::{
     hash::{HashValue, identity_hash},
     heap::{HeapId, HeapItem, HeapObjectRead},
     intern::{StaticStrings, StringId},
-    types::{LazyHeapSet, PyTrait, Type},
-    value::{EitherStr, Value},
+    types::{LazyHeapSet, PyTrait, Type, TypeRef, str::PyStr},
+    value::Value,
 };
 
 /// CPython's `typing.TypeAliasType`: what `type X = <value>` binds to.
@@ -57,12 +57,8 @@ impl TypeAliasType {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, TypeAliasType> {
-    fn py_type(&self, _vm: &VM<'h>) -> Type {
-        Type::TypeAliasType
-    }
-
-    fn py_len(&self, _vm: &VM<'h>) -> Option<usize> {
-        None
+    fn py_type(&self, _vm: &VM<'h>) -> TypeRef {
+        Type::TypeAliasType.into()
     }
 
     fn py_eq_impl(&self, _other: &Value, _vm: &mut VM<'h>) -> RunResult<Option<bool>> {
@@ -80,9 +76,9 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, TypeAliasType> {
         Ok(f.write_str(vm.interns.get_str(self.get(vm.heap).name))?)
     }
 
-    fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
+    fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
         // Fast path: interned names match by id, with no string comparison.
-        if let Some(ss) = attr.static_string(vm.interns) {
+        if let Some(ss) = attr.static_string(vm) {
             return match ss {
                 StaticStrings::DunderName => Ok(Some(CallResult::Value(Value::InternString(self.get(vm.heap).name)))),
                 StaticStrings::DunderValue => self.alias_value(vm).map(|v| Some(CallResult::Value(v))),
@@ -90,7 +86,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, TypeAliasType> {
             };
         }
         // Slow path: a name built at runtime is a heap str.
-        match attr.as_str(vm.interns) {
+        match attr.as_str(vm) {
             "__name__" => Ok(Some(CallResult::Value(Value::InternString(self.get(vm.heap).name)))),
             "__value__" => self.alias_value(vm).map(|v| Some(CallResult::Value(v))),
             _ => Ok(None),

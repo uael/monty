@@ -4,13 +4,13 @@ use std::mem;
 
 use crate::{
     args::{ArgValues, FromArgs},
-    builtins::{Builtins, BuiltinsFunctions},
+    builtins::BuiltinsFunctions,
     bytecode::{CallResult, VM},
     defer_drop, defer_drop_mut,
     exception_private::{ExcType, RunError, RunResult, SimpleException},
     frozen::FrozenFunction,
     heap::{DropGuard, HeapData},
-    types::{BuiltinType, List, PyTrait, allocate_tuple, tuple::TupleVec},
+    types::{List, PyTrait, Tuple, Type, tuple::TupleVec},
     value::Value,
 };
 
@@ -72,32 +72,29 @@ def __monty_zip(iterables, strict, iter_, next_, stop_iteration, tuple_, value_e
 /// Note: In Python this returns an iterator, but we return a list for simplicity.
 pub fn builtin_zip(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     let ZipArgs { iterables, strict } = ZipArgs::from_args(args, vm)?;
+    let iterables = iterables.into_iter();
     defer_drop_mut!(iterables, vm);
     // CPython's `strict` is truthy-checked (not strict typed), so test the raw
     // value rather than asking the macro to coerce to a strict `bool`.
     defer_drop!(strict, vm);
-    let strict = strict.py_bool(vm)?;
+    let strict = strict.py_bool_sync(vm)?;
 
-    if iterables.is_empty() {
+    if iterables.as_slice().is_empty() {
         // zip() with no arguments returns empty list
-        let heap_id = vm.heap.allocate(HeapData::List(List::new(Vec::new())));
-        return Ok(CallResult::Value(Value::Ref(heap_id)));
+        return Ok(CallResult::Value(List::empty(vm.heap)));
     }
-    if iterables
-        .iter()
-        .any(|iterable| vm.unfinished_generator(iterable).is_some())
-    {
-        let iterables = allocate_tuple(TupleVec::from_vec(mem::take(iterables)), vm.heap);
+    if iterables.as_slice().iter().any(|iterable| is_generator(iterable, vm)) {
+        let iterables = Tuple::allocate(TupleVec::from_vec(mem::take(iterables).collect()), vm.heap);
         return vm.call_frozen_exact(
             FrozenFunction::Zip,
             [
                 iterables,
                 Value::Bool(strict),
-                Value::Builtin(Builtins::Type(BuiltinType::Iterator)),
-                Value::Builtin(Builtins::Function(BuiltinsFunctions::Next)),
-                Value::Builtin(Builtins::ExcType(ExcType::StopIteration)),
-                Value::Builtin(Builtins::Type(BuiltinType::Tuple)),
-                Value::Builtin(Builtins::ExcType(ExcType::ValueError)),
+                Value::from(Type::Iterator),
+                Value::from(BuiltinsFunctions::Next),
+                Value::from(Type::StopIteration),
+                Value::from(Type::Tuple),
+                Value::from(Type::ValueError),
             ],
         );
     }
@@ -105,7 +102,7 @@ pub fn builtin_zip(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     // Create iterators for each iterable
     let iterators: Vec<Value> = Vec::with_capacity(iterables.len());
     defer_drop_mut!(iterators, vm);
-    for iterable in iterables.drain(..) {
+    for iterable in iterables {
         iterators.push(iterable.into_py_iter(vm)?.require_synchronous(vm)?);
     }
     let mut iterators = iterators.iter().map(|iter| iter.read(vm)).collect::<Vec<_>>();
@@ -147,21 +144,18 @@ pub fn builtin_zip(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
             }
         }
 
-        // Create tuple from collected items
         let (tuple_items, vm) = items_guard.into_parts();
-        let tuple_val = allocate_tuple(tuple_items, vm.heap);
-        result.push(tuple_val);
+        result.push(Tuple::allocate(tuple_items, vm.heap));
     }
 
     let (result, vm) = result_guard.into_parts();
-    let heap_id = vm.heap.allocate(HeapData::List(List::new(result)));
-    Ok(CallResult::Value(Value::Ref(heap_id)))
+    Ok(CallResult::Value(List::allocate(result, vm.heap)))
 }
 
 /// Argument shape for `zip(*iterables, strict=False)`.
 ///
 /// `strict` is held as a `Value` because CPython evaluates it via truthiness
-/// (`py_bool`), not strict-type equality, so accepting any value is correct.
+/// (`py_bool_sync`), not strict-type equality, so accepting any value is correct.
 #[derive(FromArgs)]
 #[from_args(name = "zip")]
 struct ZipArgs {
@@ -187,4 +181,10 @@ fn strict_length_error(exhausted_arg: usize, num_longer_args: usize, relation: &
         format!("zip() argument {exhausted_arg} is {relation} than {others}"),
     )
     .into()
+}
+
+/// Whether `value` is a generator, whose body may call the host, so [`ZIP_SOURCE`]
+/// reads it on the VM's own loop.
+fn is_generator(value: &Value, vm: &VM<'_>) -> bool {
+    matches!(value, Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::Generator(generator) if !generator.is_coroutine()))
 }

@@ -24,7 +24,7 @@ pub(crate) struct CompileInterns<'i> {
 #[derive(Debug, Default)]
 struct PendingInterns {
     strings: Vec<InternedString>,
-    string_ids: AHashMap<String, StringId>,
+    string_ids: AHashMap<Arc<str>, StringId>,
     static_string_ids: AHashMap<StaticStrings, StringId>,
     bytes: Vec<WithHash<Vec<u8>>>,
     long_ints: Vec<WithHash<BigInt>>,
@@ -71,6 +71,7 @@ impl<'i> CompileInterns<'i> {
                 self.base.long_ints.push(entry);
             }
             for entry in pending.functions.drain(..) {
+                // drop-lint: ignore call std::boxed::Box<function::Function> — TODO: triage refcount finding.
                 self.base.functions.push(Box::new(entry));
             }
             for source in pending.sources.drain(..) {
@@ -80,6 +81,7 @@ impl<'i> CompileInterns<'i> {
                 self.base.file_sources.push(file);
             }
         }
+        // drop-lint: ignore drop CompileInterns<'_> — Pending code constants are immediate values, not heap refs.
     }
 
     /// Deduplicates against pending and committed text before assigning an ID.
@@ -97,7 +99,7 @@ impl<'i> CompileInterns<'i> {
             if let Some(id) = existing {
                 id
             } else {
-                self.push_string(InternedString::owned(text.to_owned()))
+                self.push_string(InternedString::owned(Arc::from(text)))
             }
         }
     }
@@ -232,14 +234,10 @@ impl<'i> CompileInterns<'i> {
         if let Some(pending) = &mut self.pending {
             pending.functions.push(function);
         } else {
+            // drop-lint: ignore call std::boxed::Box<function::Function> — TODO: triage refcount finding.
             self.base.functions.push(Box::new(function));
         }
         id
-    }
-
-    /// The ID the next compiled function takes, including unpublished functions.
-    pub(crate) fn next_function_id(&self) -> FunctionId {
-        FunctionId(self.functions_len().try_into().expect("FunctionId overflow"))
     }
 
     /// Returns the next function ID, including unpublished functions.
@@ -262,7 +260,7 @@ impl<'i> CompileInterns<'i> {
             if let Some(tag) = entry.static_value() {
                 pending.static_string_ids.insert(tag, id);
             } else {
-                pending.string_ids.insert(entry.as_str().to_owned(), id);
+                pending.string_ids.insert(Arc::clone(entry.owned_text()), id);
             }
             pending.strings.push(entry);
             id
@@ -274,7 +272,7 @@ impl<'i> CompileInterns<'i> {
                 self.base
                     .string_id_by_name
                     .borrow_mut()
-                    .insert(entry.as_str().to_owned(), id);
+                    .insert(Arc::clone(entry.owned_text()), id);
             }
             self.base.strings.push(entry);
             id

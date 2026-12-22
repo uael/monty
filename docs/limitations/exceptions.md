@@ -1,30 +1,29 @@
 # Exceptions
 
-Monty implements a fixed set of exception classes, listed below. Sandboxed
-code **cannot define new exception classes**: the `class` statement exists
-(see [classes.md](classes.md)) but classes cannot inherit, so there is no way
-to subclass `BaseException`/`Exception`. `raise` must therefore use one of
-these built-ins; `raise MyClass()` on a plain user class raises
+Monty implements a fixed set of exception classes, listed below.
+Sandboxed code can define its own exception classes on top of them (see [Custom subclasses](#custom-subclasses)).
+`raise MyClass()` on a class that inherits no exception raises
 `TypeError: exceptions must derive from BaseException`, as in CPython.
 
 ## Implemented exception classes
 
-`BaseException`, `Exception`, `SystemExit`, `KeyboardInterrupt`,
+`BaseException`, `Exception`, `SystemExit`, `KeyboardInterrupt`, `GeneratorExit`,
 `ArithmeticError`, `OverflowError`, `ZeroDivisionError`, `LookupError`,
 `IndexError`, `KeyError`, `RuntimeError`, `NotImplementedError`,
 `RecursionError`, `AttributeError`, `NameError`,
 `UnboundLocalError`, `ValueError`, `UnicodeDecodeError`, `UnicodeEncodeError`,
 `ImportError`, `ModuleNotFoundError`, `OSError`, `FileNotFoundError`, `FileExistsError`,
 `IsADirectoryError`, `NotADirectoryError`, `PermissionError`,
-`AssertionError`, `MemoryError`, `StopIteration`, `GeneratorExit`,
-`SyntaxError`, `TimeoutError`, `TypeError`.
+`AssertionError`, `MemoryError`, `StopIteration`, `SyntaxError`,
+`TimeoutError`, `TypeError`.
 
-Module-specific: `dataclasses.FrozenInstanceError` (a subclass of `AttributeError`, which code imports from
-`dataclasses`, as in CPython), `json.JSONDecodeError` and `tomllib.TOMLDecodeError` (subclasses of `ValueError`),
+Module-specific: `json.JSONDecodeError` and `tomllib.TOMLDecodeError` (subclasses of `ValueError`),
 `re.PatternError` / `re.error`, `io.UnsupportedOperation` (catchable as
 both `OSError` and `ValueError`, matching CPython's dual parentage),
-`asyncio.CancelledError` (a direct `BaseException` subclass, which nothing
-in Monty raises — see [asyncio.md](asyncio.md)).
+`dataclasses.FrozenInstanceError` (a subclass of `AttributeError`),
+`asyncio.InvalidStateError` (a subclass of `Exception`) and `asyncio.CancelledError` (a subclass of
+`BaseException`). Hosts see the last two under CPython's defining-module names,
+`asyncio.exceptions.InvalidStateError` and `asyncio.exceptions.CancelledError`.
 
 ## Exception classes NOT implemented
 
@@ -36,12 +35,13 @@ in Monty raises — see [asyncio.md](asyncio.md)).
 `InterruptedError`, `ProcessLookupError`, `ReferenceError`,
 `StopAsyncIteration`, `SystemError`, `TabError`, `IndentationError`,
 `UnicodeError` (parent), `UnicodeTranslateError`,
-`EncodingWarning`, `EnvironmentError` / `IOError` aliases,
+`EncodingWarning`,
 `ExceptionGroup` / `BaseExceptionGroup` (see [language.md](language.md)).
 
 ## Constructor signature
 
-All exception constructors accept **zero or one string argument** only.
+All exception constructors accept **zero or one string argument** only, except `StopIteration`, which accepts one
+argument of any type and keeps it as `.value`.
 Multi-argument forms used in CPython (e.g. `OSError(errno, strerror, filename)`,
 `UnicodeDecodeError(encoding, obj, start, end, reason)`) are
 not supported; passing more than one argument raises an internal error.
@@ -68,15 +68,18 @@ not supported; passing more than one argument raises an internal error.
     `repr()` uses the generic single-message form instead.
 
 - The dotted exception classes — `json.JSONDecodeError`, `tomllib.TOMLDecodeError`, `re.PatternError`,
-    `binascii.Error`, `binascii.Incomplete`, `_csv.Error`, `asyncio.CancelledError` — repr under their qualified name:
+    `binascii.Error`, `binascii.Incomplete`, `_csv.Error`, `statistics.StatisticsError`,
+    `asyncio.exceptions.InvalidStateError` — repr under their qualified name:
     `binascii.Error('bad')` where CPython gives `Error('bad')`.
     `type(exc).__name__` and `str(type(exc))` match CPython.
+    The `pydantic` exceptions are covered in [pydantic.md](pydantic.md).
 
-- `exc.__cause__`, `exc.__context__` and `exc.__suppress_context__` are read-only: `exc.__cause__ = other` raises
-    `AttributeError`, where CPython accepts an exception or `None`.
+- `exc.__cause__`, `exc.__context__` and `exc.__suppress_context__` are read-only on a builtin exception:
+    `exc.__cause__ = other` raises `AttributeError`, where CPython accepts an exception or `None`.
+    An instance of a [custom subclass](#custom-subclasses) accepts them as CPython does.
 
 - An exception rebuilt from a copy loses its chain: one that escapes a nested synchronous call (a `sorted()` key,
-    `json.dumps(default=...)`, a `__repr__`) reaches the outer handler with `__cause__` reset to `None`,
+    `json.dumps(default=...)`, a `__repr__`, a generator driven by `sorted()`) reaches the outer handler with `__cause__` reset to `None`,
     `__suppress_context__` to `False`, and `__context__` set to the exception the *caller* was handling, if any,
     rather than the one the callee was handling.
 
@@ -88,33 +91,18 @@ not supported; passing more than one argument raises an internal error.
 
 ## Custom subclasses
 
-`class Refused(Exception):` works, and so does a subclass of that. An instance
-is raisable and catchable, `args` follows `BaseException`, and the traceback
-names the sandbox class. Raising an instance of a class that does *not* descend
-from a builtin exception still fails with
-`TypeError: exceptions must derive from BaseException`.
+A class can inherit any exception class above (`class Refused(ValueError):`).
+Its instances are raised, caught, chained and printed as in CPython, with these differences:
 
-Divergences:
-
-- **The type a host sees is the builtin ancestor.** A `MontyException` carries
-    the class name alongside `exc_type`, which stays the nearest builtin the
-    class descends from (`Exception` for `class Refused(Exception)`). A host
-    that matches on the type keeps matching; one that wants the sandbox name
-    reads it from the exception.
-- **A custom `__str__` does not change the traceback.** The message a raise
-    records is rendered from `args`, as `BaseException.__str__` does, because a
-    raise cannot run sandbox code while it is unwinding. `str(exc)` inside the
-    sandbox still dispatches `__str__`.
-- **`__cause__`, `__context__` and `__suppress_context__` are attributes of the
-    instance.** `raise X from Y` and a raise in a handler record them as on a
-    builtin exception, and an assignment to one of them is an ordinary
-    attribute write, where a builtin exception refuses it.
-- **`__traceback__` is absent**, so an exception cannot be re-raised with a
-    traceback it carries.
-- **`BaseException.__init__` is not callable.** A class that writes its own
-    `__init__` and wants `args` assigns `self.args` itself; there is no
-    `super().__init__(...)` to call, since `super()` does not exist (see
-    [classes.md](classes.md)).
+- A raise records the message `BaseException.__str__` gives from `args`: a `__str__` the class defines
+    is used by `str(exc)`, but not by the traceback line or the message a host receives.
+- A host receives the exception as its nearest builtin ancestor, with the class name as `user_type`:
+    the traceback reads `Refused: why`, and a host matching on type sees `ValueError`.
+    A WebAssembly worker drops the class name and reports the builtin ancestor.
+- Assigning `args` accepts a tuple or a list; CPython accepts any iterable.
+- `copy.deepcopy` copies `args` shallowly; CPython deep-copies them.
+- A class cannot inherit both an exception and another native type, and the fields CPython gives some exception
+    classes (`OSError.errno`, `UnicodeDecodeError.start`, `StopIteration.value`, ...) are absent on a subclass.
 
 ## Control flow in `finally`
 
@@ -154,16 +142,7 @@ Known caret divergences:
     binary expression.
 
 Monty never emits CPython's `Did you mean: '...'?` suggestions on
-`NameError`/`AttributeError`. This divergence is invisible to the test
-suite: `scripts/run_traceback.py` strips the suggestions from CPython's output
+`NameError`/`AttributeError`, nor the `Did you mean 'name'?` that CPython adds to an unexpected keyword argument
+error. The `NameError`/`AttributeError` divergence is invisible to the test
+suite: `scripts/run_traceback.py` strips those suggestions from CPython's output
 before comparison, so traceback tests cannot catch it.
-
-An exception raised inside a Python callable that native code invokes
-*synchronously* — a user-defined
-`__iter__`/`__next__`/`__contains__`/`__repr__`/`__str__`, and the body of a
-generator that something walks for you (`for`, `next()`, `list()`, a
-comprehension; see [generators.md](generators.md)) — omits the **calling**
-frame from its traceback; the callee frame is present.
-CPython shows both. The re-entrant call path (`evaluate_function`) does not
-splice the host call site into the traceback. The exception type and message
-are unaffected.

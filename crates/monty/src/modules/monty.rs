@@ -43,7 +43,7 @@ pub(crate) enum MontyFunctions {
 }
 
 /// Creates the `monty` module on the heap.
-pub fn create_module(vm: &mut VM<'_>) -> HeapId {
+pub fn create_module(vm: &mut VM<'_>) -> Module {
     let mut module = Module::new(StaticStrings::Monty, vm.interns);
     module.set_attr(
         StaticStrings::Rebound,
@@ -60,7 +60,7 @@ pub fn create_module(vm: &mut VM<'_>) -> HeapId {
         Value::ModuleFunction(ModuleFunctions::Monty(MontyFunctions::Unawaited)),
         vm,
     );
-    vm.heap.allocate(HeapData::Module(Box::new(module)))
+    module
 }
 
 /// Dispatches a call to a `monty` module function.
@@ -95,9 +95,11 @@ fn call_rebound(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     defer_drop!(x, vm);
     defer_drop!(source, vm);
     defer_drop!(target, vm);
-    let source = namespace(source, "rebound", "source", vm)?;
-    let target = namespace(target, "rebound", "target", vm)?;
-    copy::rebound(x, source, target, memo, vm)
+    let under = copy::Rebinding {
+        source: namespace(source, "rebound", "source", vm)?,
+        target: namespace(target, "rebound", "target", vm)?,
+    };
+    copy::rebound(x, under, memo, vm)
 }
 
 /// `instance(cls, fields)`, bound as a pure-Python `def` binds.

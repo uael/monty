@@ -1,6 +1,7 @@
 # pydantic-monty-client
 
 Python client for the Monty sandbox.
+Requires Python 3.11 or newer.
 
 Most users want [`pydantic-monty`](https://pypi.org/project/pydantic-monty/)
 instead, which pulls in this package plus
@@ -15,6 +16,10 @@ uv add pydantic-monty-client
 # or
 pip install pydantic-monty-client
 ```
+
+The client wheel does not contain the worker, vendored CPython modules, or typeshed stubs.
+The client source distribution contains the `monty` and `monty-typeshed` crates with their upstream licences and notices,
+but not `monty-runtime`.
 
 ## Usage with a remote monty server
 
@@ -39,6 +44,15 @@ if __name__ == '__main__':
     asyncio.run(main())
 ```
 
+`AsyncMontyRemote(url, pre_warm=2)` keeps two sessions open and ready, so a checkout takes one, or waits for one still
+dialing, instead of dialing; a checkout that finds neither dials for itself.
+`__aenter__` waits for them to open, raising if one cannot (`pre_warm_wait=False` opens them in the background
+instead, retrying a failed open with a backoff); they are replaced in the background as checkouts take them, and count
+against `max_processes`.
+`metadata` is called for each of these sessions as the pool dials it, from a pool thread; a checkout takes one only if
+its own `metadata` call returned the same value, and otherwise closes the ready sessions and dials for itself.
+Leave `pre_warm` off when one pool's checkouts send different metadata, such as per-user credentials.
+
 `MontyDisconnectError` exposes `status_code`, `status_message`, `cause` and `transport_error` when available.
 These fields preserve the status the server ended the stream with, or the transport or protocol failure, not proof that
 the request did or did not run.
@@ -48,12 +62,24 @@ Disconnect messages include the server's status, cause and message, or the trans
 nothing ran.
 It subclasses `MontyError`, not `RuntimeError`, so a retry loop around `checkout()` must catch it by name.
 Its `retryable` attribute identifies temporary refusals, and `retry_after` gives the server's suggested delay in seconds, when present.
+The client retries a refused checkout once when the server sends a single valid `Retry-After` of at most two seconds.
+The wait and retry share a five-second budget and respect the original checkout and dial deadlines.
 Remote connection failures raise `MontyConnectError`, a `MontyError` subclass with `status_code`,
 `status_message`, `cause` and `transport_error` attributes.
 A CPU-mode remote server requires a finite client `request_timeout`; without one, checkout raises `MontyConfigurationError`.
 Malformed request metadata also raises `MontyConfigurationError` before any connection attempt.
-Creating a pool with invalid settings raises it too: `min_processes` above `max_processes`, or a local CPU clock
+Creating a pool with invalid settings raises it too: `min_processes` (or `pre_warm`) above `max_processes`, or a local CPU clock
 off Linux or without a finite `request_timeout`.
+
+Operations under `AsyncMonty` or `AsyncMontyRemote` return coroutines, not eagerly started `asyncio.Future` objects.
+Await them directly or schedule them with `asyncio.create_task()` if you need a task to cancel.
+Blocking callbacks block the event loop; see [async host functions](https://pydantic.dev/docs/monty/concepts/host-functions/#async-host-functions).
+
+By default a session of any pool, local or remote, starts with an [import prelude](https://pydantic.dev/docs/monty/limitations/modules/#import-prelude):
+modules such as `json` are bound by `lazy import` and load on first use of their name.
+`inputs` and assignments rebind those names; while a prelude binding stands, `external_lookup` is not asked for that name.
+Pass `checkout(import_prelude=False)` to require explicit imports.
+A worker or remote server older than the option ignores it, so its sessions require explicit imports.
 
 ## Host decode budget
 
@@ -66,6 +92,7 @@ Separately, the transport refuses any message larger than the budget, clamped be
 
 ## Usage with a local monty worker
 
+Async snapshot resume operations claim the snapshot when they start running, not when the coroutine is created.
 `AsyncFutureSnapshot.resume_auto()` raises without consuming the snapshot when no host coroutines remain to await,
 including after `load_snapshot()`.
 Resolve the pending calls manually with `await snapshot.resume({call_id: {'return_value': value}})` instead.
@@ -78,6 +105,7 @@ first import, and a factory runs once, when a feed first needs it, and may be as
 An `ExternalModule` copies its `attrs` dict at construction and imports as a `module` object: callables become host
 functions, nested `ExternalModule` values become importable submodules, and other values are converted normally.
 Its `id` identifies the module when it crosses back out of the sandbox.
+With `pool.checkout(type_check=True)`, `feed_run(..., mount=...)` also [checks static file imports](https://pydantic.dev/docs/monty/type-checking/#imports-from-mounted-files), preferring neighbouring `.pyi` files.
 With `stream_async_calls` (on by default for `AsyncMontyRemote`, off for `AsyncMonty`), a `feed_run` call to a
 coroutine function (by `inspect.iscoroutinefunction`) in `external_lookup`
 or an `ExternalModule` that is not awaited at once starts without suspending the worker: the call returns an awaitable
@@ -89,6 +117,12 @@ An import of a non-bundled name the mapping does not answer reads `<cwd>/name/__
 
 This requires the `pydantic-monty-runtime` package, which is generally
 installed as part of the `pydantic-monty` meta-package.
+
+`Monty(pre_warm=2)` and `AsyncMonty(pre_warm=2)` keep two idle workers ready beyond those checked out: each one a
+checkout takes is replaced in the background, and a checkout that finds none waits for one already spawning, or spawns
+its own when every spawning one is already claimed.
+They count against `max_processes`, alongside `min_processes`, which stays a floor on live workers, so a `pre_warm`
+above `max_processes` raises `MontyConfigurationError`.
 
 ```python
 from pydantic_monty import Monty
@@ -148,6 +182,17 @@ with Monty() as pool:
         #> greet(x)
 ```
 
+## Trace context for remote sessions
+
+Each `feed_run`, `feed_start` and load on an `AsyncMontyRemote` session sends the W3C `traceparent` of the current
+OpenTelemetry span, so a server that records the session parents that feed's spans to it.
+When the server names its span for a call, the host callback runs with that span current, or with
+`instrument_telemetry()` under Monty's own span for the call, a child of the server's.
+If the server's spans are not exported to your tracing backend, spans started in host callbacks appear there without
+their parent.
+This needs `opentelemetry-api` only, not `instrument_telemetry()`; without the package, or without a current span,
+nothing is sent.
+
 ## Tracing snapshot handlers
 
 All sync and async snapshot types provide `snapshot.trace_context()` for manual handlers.
@@ -176,7 +221,8 @@ with Monty() as pool:
 
 The returned context preserves baggage and other entries captured at `feed_start` / `load_snapshot`, with the
 suspension's span when Monty tracing is enabled.
-Without Monty tracing it returns the captured context unchanged.
+Without Monty tracing, the span is the one a remote server named for the suspension, if it named one; otherwise the
+captured context is returned unchanged.
 Context is not serialized: restoring captures the restoring caller's context instead.
 The method does not activate the context or resume execution.
 It raises `ImportError` without `opentelemetry-api`, or `RuntimeError` after resume.

@@ -9,19 +9,17 @@
 
 use std::{iter, ops::Not};
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 
-use super::{CallFrame, VM};
+use super::{CallFrame, LazyBinding, VM};
 use crate::{
-    bytecode::{FrameExit, NAME_CALLABLE, NAME_GLOBAL_ONLY},
+    bytecode::{FrameExit, NAME_CALLABLE, NAME_GLOBAL_ONLY, NAME_REQUIRE_BINDING},
     exception_private::{ExcType, ExcTypeExt, RunError, RunResult},
     heap::{ContainsHeap, DropGuard, DropWithContext, HeapData, HeapId, HeapReadOutput},
-    intern::{CompileInterns, FunctionId, StringId},
+    heap_data::CellValue,
+    intern::{CompileInterns, FunctionId, StaticStrings, StringId},
     prepare::SnippetNames,
-    types::{
-        Dict, ForwardRef,
-        generator::{Generator, GeneratorKind},
-    },
+    types::{Dict, ForwardRef},
     value::Value,
 };
 
@@ -102,39 +100,6 @@ pub(crate) enum MissingNames {
     NameError,
 }
 
-impl MissingNames {
-    /// A second value of the same names, for [`FrameNamespace::clone_owned`], which has already taken the
-    /// reference that its `owner` holds.
-    fn duplicate(&self, heap: &impl ContainsHeap) -> Self {
-        match self {
-            Self::Raise => Self::Raise,
-            Self::NameError => Self::NameError,
-            Self::ForwardRef {
-                owner,
-                is_class,
-                every_name,
-            } => Self::ForwardRef {
-                owner: match owner {
-                    Value::Ref(id) => Value::Ref(*id),
-                    other => other.clone_with_heap(heap),
-                },
-                is_class: *is_class,
-                every_name: *every_name,
-            },
-        }
-    }
-}
-
-impl FrameGlobals {
-    /// The globals dict, for a frame that has one.
-    fn dict_id(&self) -> Option<HeapId> {
-        match self {
-            Self::Slots => None,
-            Self::Dict(id) => Some(*id),
-        }
-    }
-}
-
 impl<C: ContainsHeap> DropWithContext<C> for MissingNames {
     fn drop_with(self, ctx: &mut C) {
         if let Self::ForwardRef { owner, .. } = self {
@@ -168,60 +133,109 @@ impl FrameNamespace {
         }
     }
 
-    /// Every `HeapId` this namespace owns, for an owner that must release them
-    /// or walk them as children.
-    pub(crate) fn owned_ids(&self) -> impl Iterator<Item = HeapId> {
-        let (globals, locals, missing) = match self {
-            Self::Function { globals } => (Some(*globals), None, None),
-            Self::Snippet {
-                globals,
-                locals,
-                missing,
-                ..
-            } => (globals.dict_id(), *locals, Some(missing)),
-            Self::Annotate {
-                globals,
-                classdict,
-                missing,
-            } => (globals.dict_id(), *classdict, Some(missing)),
-        };
-        let owner = match missing {
-            Some(MissingNames::ForwardRef {
-                owner: Value::Ref(id), ..
-            }) => Some(*id),
-            _ => None,
-        };
-        globals.into_iter().chain(locals).chain(owner)
-    }
-
-    /// A second owner of the same namespace, taking its own reference on every
-    /// id it holds.
+    /// A second owner of this namespace, with a reference of its own on each object in it.
     pub(crate) fn clone_owned(&self, heap: &impl ContainsHeap) -> Self {
-        for id in self.owned_ids() {
+        let dict = |id: HeapId| {
             heap.heap().inc_ref(id);
-        }
+            id
+        };
+        let globals_of = |globals: FrameGlobals| match globals {
+            FrameGlobals::Slots => FrameGlobals::Slots,
+            FrameGlobals::Dict(id) => FrameGlobals::Dict(dict(id)),
+        };
         match self {
-            Self::Function { globals } => Self::Function { globals: *globals },
+            Self::Function { globals } => Self::Function {
+                globals: dict(*globals),
+            },
             Self::Snippet {
                 globals,
                 locals,
                 globals_first,
                 missing,
             } => Self::Snippet {
-                globals: *globals,
-                locals: *locals,
+                globals: globals_of(*globals),
+                locals: locals.map(dict),
                 globals_first: *globals_first,
-                missing: missing.duplicate(heap),
+                missing: missing.clone_owned(heap),
             },
             Self::Annotate {
                 globals,
                 classdict,
                 missing,
             } => Self::Annotate {
-                globals: *globals,
-                classdict: *classdict,
-                missing: missing.duplicate(heap),
+                globals: globals_of(*globals),
+                classdict: classdict.map(dict),
+                missing: missing.clone_owned(heap),
             },
+        }
+    }
+
+    /// Visits each object this namespace holds a reference on, for cycle collection.
+    pub(crate) fn for_each_child_id(&self, mut on_child: impl FnMut(HeapId)) {
+        let (globals, dict, missing) = match self {
+            Self::Function { globals } => return on_child(*globals),
+            Self::Snippet {
+                globals,
+                locals: dict,
+                missing,
+                ..
+            }
+            | Self::Annotate {
+                globals,
+                classdict: dict,
+                missing,
+            } => (globals, dict, missing),
+        };
+        if let FrameGlobals::Dict(id) = globals {
+            on_child(*id);
+        }
+        dict.iter().copied().for_each(&mut on_child);
+        if let MissingNames::ForwardRef { owner, .. } = missing {
+            owner.ref_id().into_iter().for_each(on_child);
+        }
+    }
+
+    /// Hands each reference this namespace holds to `stack`, for an owner the heap frees.
+    pub(crate) fn py_dec_ref_ids(&mut self, stack: &mut Vec<HeapId>) {
+        let (globals, dict, missing) = match self {
+            Self::Function { globals } => return stack.push(*globals),
+            Self::Snippet {
+                globals,
+                locals: dict,
+                missing,
+                ..
+            }
+            | Self::Annotate {
+                globals,
+                classdict: dict,
+                missing,
+            } => (globals, dict, missing),
+        };
+        if let FrameGlobals::Dict(id) = globals {
+            stack.push(*id);
+        }
+        stack.extend(dict.take());
+        if let MissingNames::ForwardRef { owner, .. } = missing {
+            owner.py_dec_ref_ids(stack);
+        }
+    }
+}
+
+impl MissingNames {
+    /// A second owner of the same choice, with a reference of its own on the owner it names.
+    fn clone_owned(&self, heap: &impl ContainsHeap) -> Self {
+        match self {
+            Self::Raise => Self::Raise,
+            Self::ForwardRef {
+                owner,
+                is_class,
+                every_name,
+            } => Self::ForwardRef {
+                owner: owner.clone_with_heap(heap),
+                is_class: *is_class,
+                every_name: *every_name,
+            },
+            Self::NameError => Self::NameError,
         }
     }
 }
@@ -236,26 +250,26 @@ pub(crate) fn function_namespace(globals: Option<HeapId>, heap: &impl ContainsHe
     })
 }
 
-impl<C: ContainsHeap> DropWithContext<C> for Box<FrameNamespace> {
+impl<C: ContainsHeap> DropWithContext<C> for FrameNamespace {
     fn drop_with(self, ctx: &mut C) {
-        match *self {
-            FrameNamespace::Function { globals } => ctx.heap_mut().dec_ref(globals),
-            FrameNamespace::Snippet {
+        match self {
+            Self::Function { globals } => ctx.dec_ref(globals),
+            Self::Snippet {
                 globals,
                 locals,
                 missing,
                 ..
             }
-            | FrameNamespace::Annotate {
+            | Self::Annotate {
                 globals,
                 classdict: locals,
                 missing,
             } => {
                 if let FrameGlobals::Dict(globals) = globals {
-                    ctx.heap_mut().dec_ref(globals);
+                    ctx.dec_ref(globals);
                 }
                 if let Some(locals) = locals {
-                    ctx.heap_mut().dec_ref(locals);
+                    ctx.dec_ref(locals);
                 }
                 missing.drop_with(ctx);
             }
@@ -264,9 +278,8 @@ impl<C: ContainsHeap> DropWithContext<C> for Box<FrameNamespace> {
 }
 
 impl<'h> VM<'h> {
-    /// The `exec()` / `eval()` globals dict the current frame resolves its
-    /// globals through, borrowed, or `None` for slot globals: what a function
-    /// or a class made in this frame carries.
+    /// The `exec()` / `eval()` globals dict the current frame resolves its globals through,
+    /// borrowed, or `None` for slot globals: what a function or a class made here carries.
     pub(crate) fn dict_globals(&self) -> Option<HeapId> {
         self.current_frame
             .namespace
@@ -388,28 +401,7 @@ impl<'h> VM<'h> {
         );
         vm.push_admitted_frame(frame);
         Ok(())
-    }
-
-    /// Makes a coroutine over an admitted snippet, for a body compiled with
-    /// `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT`.
-    ///
-    /// The mirror of [`push_snippet_frame`](Self::push_snippet_frame): the
-    /// snippet is published the same way, but nothing runs until something
-    /// resumes what comes back, so the recursion level is taken when its frame
-    /// is spliced in rather than here.
-    pub(crate) fn snippet_coroutine(
-        &mut self,
-        func_id: FunctionId,
-        overlay: CompileInterns<'_>,
-        namespace: Box<FrameNamespace>,
-    ) -> Value {
-        // Publication makes the code borrowable. Nothing fallible or re-entrant
-        // may intervene between admission and holding the body somewhere.
-        overlay.commit();
-        let mut locals = Vec::new();
-        locals.resize_with(self.interns.get_function(func_id).namespace_size, || Value::Undefined);
-        let coroutine = Generator::new(GeneratorKind::Coroutine, func_id, locals, Some(namespace));
-        self.heap.allocate_as(coroutine).into_value()
+        // drop-lint: ignore drop std::option::Option<CompileInterns<'_>> — Rejected code has only immediate constants.
     }
 
     /// The dict `locals()` returns in the current frame.
@@ -502,17 +494,26 @@ impl<'h> VM<'h> {
                 && !matches!(self.globals[usize::from(slot)], Value::Undefined)
             {
                 let value = self.globals[usize::from(slot)].clone_with_heap(self.heap);
-                self.push(value);
+                self.push_import_binding(value, LazyBinding::Slot(slot), None)?;
                 return Ok(None);
             }
             if let Some(value) = self.namespace_get(locals, name_id)? {
-                self.push(value);
+                self.push_import_binding(value, LazyBinding::Name(name_id), Some(locals))?;
                 return Ok(None);
             }
         }
         match globals {
+            FrameGlobals::Slots if flags & NAME_REQUIRE_BINDING != 0 => {
+                let value = &self.globals[usize::from(slot)];
+                if matches!(value, Value::Undefined) {
+                    Err(self.name_error(slot, Some(name_id)))
+                } else {
+                    self.push_import_binding(value.clone_with_heap(self.heap), LazyBinding::Slot(slot), None)?;
+                    Ok(None)
+                }
+            }
             FrameGlobals::Slots if flags & NAME_CALLABLE != 0 && stringify.is_none() && !without_host => {
-                self.load_global_callable(slot, name_id);
+                self.load_global_callable(slot, name_id)?;
                 Ok(None)
             }
             // An unresolved name stringifies, or raises, rather than asking the host.
@@ -529,7 +530,9 @@ impl<'h> VM<'h> {
             },
             FrameGlobals::Dict(dict) => {
                 if let Some(value) = self.namespace_get(dict, name_id)? {
-                    self.push(value);
+                    self.push_import_binding(value, LazyBinding::Name(name_id), Some(dict))?;
+                } else if flags & NAME_REQUIRE_BINDING != 0 {
+                    return Err(self.name_error(slot, Some(name_id)));
                 } else if let Some(builtin) = self.builtin_for_name(name_id) {
                     self.push(builtin);
                 } else if stringify.is_some() {
@@ -610,7 +613,7 @@ impl<'h> VM<'h> {
             *is_class,
             *globals,
         );
-        Value::Ref(self.heap.allocate(HeapData::ForwardRef(Box::new(forward_ref))))
+        Value::allocate(forward_ref, self.heap)
     }
 
     /// Whether a `FORWARDREF` annotation evaluation is on the stack, during
@@ -682,11 +685,13 @@ impl<'h> VM<'h> {
                 .filter(|name_id| *name_id != StringId::default())
                 .map(|name_id| (usize::from(slot), name_id))
         });
-        // Cell slots go last so a captured parameter's live cell value replaces
-        // the stale copy left in its parameter slot under the same name.
-        let cell_slots: AHashSet<usize> = frame
-            .function_id
-            .map(|id| this.interns.get_function(id))
+        let function = frame.function_id.map(|id| this.interns.get_function(id));
+        let captured_params: AHashMap<usize, usize> = function
+            .into_iter()
+            .flat_map(|func| func.cell_var_slots.iter().zip(&func.cell_param_indices))
+            .filter_map(|(cell, param)| param.map(|slot| (slot, cell.index())))
+            .collect();
+        let cell_slots: AHashSet<usize> = function
             .into_iter()
             .flat_map(|func| {
                 func.cell_var_slots
@@ -696,17 +701,22 @@ impl<'h> VM<'h> {
             })
             .collect();
         for (slot, name_id) in names.clone().filter(|(slot, _)| !cell_slots.contains(slot)) {
-            let value = this.stack[base + slot].clone_with_heap(this.heap);
+            // Read captured parameters through their cells at their original positions.
+            let value = if let Some(&cell) = captured_params.get(&slot) {
+                this.stack[base + cell]
+                    .get_as::<CellValue>(this.heap)
+                    .expect("captured parameter has a cell")
+                    .0
+                    .clone_with_heap(this.heap)
+            } else {
+                this.stack[base + slot].clone_with_heap(this.heap)
+            };
             this.snapshot_entry(dict_id, name_id, value)?;
         }
         for (slot, name_id) in names.filter(|(slot, _)| cell_slots.contains(slot)) {
-            let value = match &this.stack[base + slot] {
-                Value::Ref(cell_id) => match this.heap.get(*cell_id) {
-                    HeapData::Cell(cell) => cell.0.clone_with_heap(this.heap),
-                    _ => Value::Undefined,
-                },
-                _ => Value::Undefined,
-            };
+            let value = this.stack[base + slot]
+                .get_as::<CellValue>(this.heap)
+                .map_or(Value::Undefined, |cell| cell.0.clone_with_heap(this.heap));
             this.snapshot_entry(dict_id, name_id, value)?;
         }
         let (dict, _) = dict_guard.into_parts();
@@ -728,6 +738,24 @@ impl<'h> VM<'h> {
             .expect("frozen code has a Python caller")
     }
 
+    /// The caller frame's module name (`__name__`), for synthesizing a new
+    /// class's `__module__`: the `"__name__"` entry of an explicit globals dict
+    /// when bound, otherwise `'__main__'`.
+    pub(crate) fn caller_module_name(&self) -> Value {
+        if let Some(globals) = self
+            .namespace_frame()
+            .namespace
+            .as_deref()
+            .and_then(FrameNamespace::dict_globals)
+            && let HeapData::Dict(dict) = self.heap.get(globals)
+            && let Some(name) = dict.get_by_str("__name__", self.heap, self.interns)
+        {
+            name.clone_with_heap(self.heap)
+        } else {
+            Value::InternString(self.interns.intern_static(StaticStrings::DunderMain))
+        }
+    }
+
     /// Stores one `locals()` entry, skipping unbound slots.
     fn snapshot_entry(&mut self, dict_id: HeapId, name_id: StringId, value: Value) -> RunResult<()> {
         if matches!(value, Value::Undefined) {
@@ -740,7 +768,7 @@ impl<'h> VM<'h> {
     /// The globals and locals the current frame resolves names through.
     ///
     /// A frame with no namespace resolves like compiled module code.
-    fn frame_namespace(&self) -> (FrameGlobals, Option<HeapId>) {
+    pub(super) fn frame_namespace(&self) -> (FrameGlobals, Option<HeapId>) {
         match self.current_frame.namespace.as_deref() {
             None => (FrameGlobals::Slots, None),
             Some(FrameNamespace::Function { globals }) => (FrameGlobals::Dict(*globals), None),

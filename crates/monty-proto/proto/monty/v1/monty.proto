@@ -272,6 +272,42 @@ message Type {
   // attrs, an empty set leaves them unchanged. The worker never sends attrs
   // for a sandbox class.
   NodePairs attrs = 5;
+  // How the sandbox compares instances with `==`, so a host proxy can follow
+  // it. Only the worker sets it, for sandbox classes; the zero value (and an
+  // older worker's absent field) means identity.
+  ClassEq eq = 6;
+  // The fields a CLASS_EQ_FIELDS rule compares, in order; empty otherwise.
+  repeated string eq_fields = 7;
+  // How the sandbox hashes instances; zero means identity, as for `eq`.
+  ClassHash hash = 8;
+  // The fields a CLASS_HASH_FIELDS rule hashes, in order; empty otherwise.
+  repeated string hash_fields = 9;
+}
+
+// How a class's instances compare with `==` in the sandbox. A host cannot run
+// sandbox code, so only rules it can replay exactly carry detail. A value this
+// peer does not know reads as CUSTOM.
+enum ClassEq {
+  // No `__eq__`: equal only to the same object.
+  CLASS_EQ_IDENTITY = 0;
+  // A `@dataclass`-generated `__eq__`: equal to an instance of the same class
+  // whose `eq_fields` are all `==`.
+  CLASS_EQ_FIELDS = 1;
+  // A user-defined `__eq__`.
+  CLASS_EQ_CUSTOM = 2;
+}
+
+// How a class's instances hash in the sandbox. A value this peer does not
+// know reads as CUSTOM.
+enum ClassHash {
+  // No `__hash__` and no `__eq__`: hashed by identity.
+  CLASS_HASH_IDENTITY = 0;
+  // A `@dataclass`-generated `__hash__` over `hash_fields`.
+  CLASS_HASH_FIELDS = 1;
+  // `__hash__ = None`, explicit or implied by defining `__eq__`.
+  CLASS_HASH_UNHASHABLE = 2;
+  // A user-defined `__hash__`.
+  CLASS_HASH_CUSTOM = 3;
 }
 
 // A class instance crossing the sandbox boundary. Host-backed instances route
@@ -552,13 +588,13 @@ message ExtFunctionResult {
     // calls, RuntimeError for the rest). Only valid answering an `OsCall`
     // suspension; the worker computes it from its retained call payload.
     Unit not_handled = 5;
-    // The module's `.py` file, answering an `import` call with a non-empty
-    // `search_path`; the worker runs it as the module.
+    // Answers an Import or ImportStubs.file with a non-empty search_path.
+    // Import runs a `.py` file; ImportStubs.file reads `.pyi` or `.py` without running it.
     ModuleFile module_file = 6;
   }
 }
 
-// A module's file found on an `import` call's search path.
+// A module's file found on a virtual search path.
 message ModuleFile {
   // The virtual path it was read from.
   string path = 1;
@@ -607,7 +643,7 @@ message ClientRequest {
   // its own telemetry can attach its spans to the trace the request came
   // from. Purely additive context: the worker's execution of the request must
   // not depend on it, and it is absent whenever the client is not tracing.
-  optional string trace_parent = 20;
+  optional string traceparent = 20;
 }
 
 // Configures the REPL session this worker will serve until `Reset`, sent once
@@ -689,6 +725,9 @@ message Configure {
   // protocol version change is needed. A forwarder that cannot pass
   // `StreamedCalls` on must clear it before forwarding.
   bool accepts_streamed_calls = 17;
+  // Bind common stdlib modules with `lazy import` before the session's first feed.
+  // Omitted or false skips the prelude; pool clients send true by default.
+  bool import_prelude = 18;
 }
 
 // How a serving relay treats the session's state; workers ignore it.
@@ -740,6 +779,8 @@ message Feed {
   // (see `Configure.accepts_streamed_calls`, which must also be set). False makes them
   // suspend like any call, for a client that answers every call itself.
   bool stream_async_calls = 7;
+  // Allow the file-search form of ImportStubs before type checking this feed.
+  bool resolve_type_check_imports = 8;
 }
 
 // Ends a pending suspension by raising `exception` uncatchably at its site.
@@ -909,6 +950,13 @@ message WorkerEvent {
   // Configure acknowledgment, on the reply to `Configure` (its `first` request's
   // reply, when it carries one). Local CPU-mode clients require this.
   optional ExecutionClock execution_clock = 30;
+
+  // W3C `traceparent` of the sender's span for this suspension, set by a
+  // server that exports its own telemetry on `FunctionCall`, `OsCall`,
+  // `NameLookup` and `ResolveFutures`, so the host's work answering it joins
+  // that span. Purely additive context: handling of the event must not depend
+  // on it, a malformed value is ignored, and a worker never sets it.
+  optional string traceparent = 31;
 }
 
 enum PrintStream {
@@ -955,6 +1003,10 @@ message FunctionCall {
   // Where the call expression is in the source. Absent from a worker that
   // predates the field; the client then reports an empty range at offset 0.
   SourceRange position = 8;
+  // As `WorkerEvent.traceparent`, for one call in a `StreamedCalls` event,
+  // which carries several. Unset on a suspending `FunctionCall`, whose event
+  // names the span.
+  optional string traceparent = 9;
 }
 
 // Mid-turn, like `Print`: calls to async host functions (`Function.is_async`)
@@ -1044,6 +1096,8 @@ message OsCall {
     GetTypeHints get_type_hints = 34;
     // Create a new empty file; an existing entry must never be opened or replaced.
     CreateExclusive create_exclusive = 35;
+    // Overwrite a range in an existing regular file, without truncation.
+    WriteBytesAt write_bytes_at = 36;
   }
 
   // The arena any value-typed argument (`Getenv.default`) indexes.
@@ -1062,6 +1116,11 @@ message OsCall {
   message BytesWrite {
     string path = 1;
     bytes data = 2;
+  }
+  message WriteBytesAt {
+    string path = 1;
+    uint64 offset = 2;
+    bytes data = 3;
   }
   message Open {
     string path = 1;
@@ -1148,9 +1207,13 @@ message OsCall {
     repeated string search_path = 2;
   }
 
-  // The argument of `OsCall.import_stubs`, in source order.
+  // Ask for host module declarations or search for one module's typing file.
   message ImportStubs {
+    // Host module names, in source order. Empty when searching for a file.
     repeated string modules = 1;
+    // The same virtual search path as Import, but prefer .pyi to .py.
+    // Only sent to clients that set Feed.resolve_type_check_imports.
+    Import file = 2;
   }
 
   // The host object `OsCall.get_type_hints` asks about.

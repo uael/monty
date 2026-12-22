@@ -39,6 +39,8 @@ It shares the mounts' lexical POSIX normalization; see [filesystem callbacks](..
 for validation order and access checks.
 
 Build inputs with [`MontyObject`](../api/rust/monty-types.md#montyobject) constructors and inspect them with `as_ref()`.
+Builtin type objects use `MontyObject::type_object`, including `MontyType::Map` and `MontyType::Filter` for the lazy
+iterator constructors; `MontyObject::builtin_function` represents functions, not constructors.
 The builders on [`CallArgs`](../api/rust/monty-types.md#callargs) and [`NamedValues`](../api/rust/monty-types.md#namedvalues)
 accept owned values; their iterators return [`ObjectRef`](../api/rust/monty-types.md#objectref) views.
 Representation APIs under [`monty_types::unstable`](../api/rust/monty-types.md#unstable)
@@ -59,12 +61,16 @@ Off Linux a CPU-mode `ResourceTracker` charges elapsed time instead, so check it
 CPU-mode [`PoolConfig::subprocess`](../api/rust/monty-pool.md#poolconfig) pools independently measure child process CPU.
 They require a finite `PoolConfig::request_timeout` as a wall deadline.
 Remote deployments enable CPU enforcement in the server's local subprocess pool; remote clients adopt its clock.
-See [resource limits](../resource-limits.md#time) for platform support, sampling, fallback, and snapshot compatibility.
+See [the CPU execution clock](../resource-limits.md#cpu-execution-clock) for platform support, fallback and snapshot compatibility.
 
 A Monty process can never be made fully crash-proof against memory errors — a stack-overflow abort or an allocator abort
 takes the whole process down.
 That is the entire reason `monty-pool` exists: the crash kills a worker, the pool notices and replaces it, and your
 process is untouched.
+
+A pool session starts with an [import prelude](../limitations/modules.md#import-prelude) that loads common modules
+such as `json` on first use, unless `ReplConfig::import_prelude` is false.
+The in-process interpreter runs no prelude.
 
 ## Running untrusted code with `monty-pool`
 
@@ -145,9 +151,15 @@ A host module's `.pyi` reaches the checker through the `import_stubs` OS call be
 it returns `None` after the worker is released or discarded.
 `Checkout::pid()` is the subprocess-only OS diagnostic.
 
+[`Checkout::feed_with`](../api/rust/monty-pool.md#checkout) and [`Checkout::restore_with`](../api/rust/monty-pool.md#checkout)
+are `feed_with_cwd` and `restore` plus [`TurnOptions`](../api/rust/monty-pool.md#turnoptions), whose `traceparent` names the caller's span for the turn,
+so a remote server that records the session parents the turn's spans to it.
+A suspension the server named a span for carries it as `traceparent` on the `TurnEvent`.
+[`Checkout::dump_with`](../api/rust/monty-pool.md#checkout) uses the same options to parent the local dump span.
+
 [`Checkout::dump`](../api/rust/monty-pool.md#checkout) and [`Checkout::restore`](../api/rust/monty-pool.md#checkout) snapshot and restore a session, including onto a different worker or machine.
 Restore only unmodified snapshots whose provenance and integrity the caller has established;
-see [snapshot security](../security.md#deserializing-snapshots).
+see [snapshot security](../security/architecture.md#deserializing-snapshots).
 
 ### What the pool adds over in-process execution
 
@@ -167,6 +179,9 @@ see [snapshot security](../security.md#deserializing-snapshots).
 - **Worker recycling** — `max_checkouts_per_worker` replaces a worker after [`DEFAULT_MAX_CHECKOUTS_PER_WORKER`](../api/rust/monty-pool.md#default_max_checkouts_per_worker) (1000) checkouts; `None` never recycles, and with `PoolConfig::subprocess` `Some(1)` gives every session a fresh process.
     Remote checkouts are single-use, so the setting does not apply to them.
     While a subprocess pool is open, recycled, crashed and discarded workers are replaced in the background until `min_processes` are live again, so checkouts usually find a warm worker.
+    `PoolConfig::pre_warm` also keeps that many idle workers ready beyond those checked out, replacing each one a checkout takes.
+- **Prewarmed type checker** — `prewarm_type_checker` has subprocess workers resolve the builtins between checkouts, ahead of
+    a session's first type check, at about 6 MiB per worker outside every session's `max_memory`.
 
 Runtime errors inside the sandbox ([`PoolError::Runtime`](../api/rust/monty-pool.md#poolerror)) are not crashes: the worker and its session stay alive and
 usable.
@@ -195,9 +210,17 @@ for the budget's scope.
 These are the poolable workers: prewarmed, reused across checkouts, replaced on crash.
 
 [`PoolConfig::remote`](../api/rust/monty-pool.md#poolconfig) reaches a remote worker over gRPC at an `http://`/`https://` URL: one HTTP/2 connection per pool, one `MontySession.Session` stream per checkout.
-Those workers are single-use, never prewarmed or returned to the pool, and isolation becomes the remote host's
-responsibility.
-See [the security model](../security.md#remote-workers) before using it.
+Those workers are single-use, never returned to the pool, and isolation becomes the remote host's responsibility.
+On a remote pool `PoolConfig::pre_warm` (0 by default) keeps that many sessions open and ready, sharing `max_processes`
+with those checked out; a value above `max_processes` is a `PoolError::Configuration`.
+`Pool::new` opens them and fails if one cannot open; with `pre_warm_wait` off they open in the background, where a
+failed open is retried with a backoff.
+Each is replaced when a checkout takes it; one checkout per session already opening waits for it, and a checkout that
+finds none dials for itself.
+The pool calls `pre_warm_metadata` for each one it dials, and a checkout takes one only if it was dialed with that
+checkout's `CheckoutOptions::metadata`; otherwise it closes the ready sessions unused and dials for itself.
+Leave `pre_warm` at 0 when one pool's checkouts send different metadata, such as per-user credentials.
+See [the security model](../security/architecture.md#remote-workers) before using it.
 
 ### Host decode budget
 
@@ -237,7 +260,16 @@ Errors come back as [`MontyException`](../api/rust/monty-types.md#montyexception
 [`PrintWriter`](../api/rust/monty-types.md#printwriter) controls where `print()` output goes: `Stdout`, `Disabled`, or collected — into a `String`, or into a
 `CollectedStreams` buffer whose `entries()` label each run `stdout` or `stderr`.
 
+The built-in `errno` module is available without an import handler and uses Linux error numbers on every host.
+`from errno import ENOENT, errorcode` provides the constant and its reverse name, `errorcode[ENOENT] == 'ENOENT'`.
+See [errno limitations](../limitations/errno.md) for differences from host CPython.
+
 ### Resource limits
+
+For in-process use, add `monty-alloc` as a dependency if you plan to set `max_memory`.
+Before running with a memory budget, follow the [`monty-alloc` setup example](https://docs.rs/monty-alloc/latest/monty_alloc/#monty-alloc) to install the global allocator and arm its hard ceiling.
+
+This example sets a feed time limit and leaves the other settings at their defaults:
 
 ```rust
 use std::time::Duration;
@@ -246,7 +278,6 @@ use monty::MontyRun;
 use monty_types::{CompileOptions, PrintWriter, ResourceLimits, ResourceTracker};
 
 let limits = ResourceLimits {
-    max_memory: Some(10 * 1024 * 1024),
     max_feed_duration: Some(Duration::from_millis(20)),
     ..ResourceLimits::default()
 };
@@ -274,6 +305,9 @@ assert!(year.as_ref().as_int().is_some_and(|y| y >= 2026));
 ```
 
 `with_os_policy` configures each operation.
+`DateTimeSource::read()` returns `Option<jiff::civil::DateTime>` containing UTC components.
+It returns `None` for `CallHost` or a fixed instant that Python's `datetime` cannot represent.
+The zone conversion helpers also use `jiff::civil::DateTime`.
 `DateTimeSource::Fixed` freezes the clock, `SandboxTimeZone::Fixed` sets the local UTC offset, `SandboxTimeZone::named` takes an IANA zone name, and
 `RandomStart::Seed` seeds `random` for reproducible runs.
 `named` needs a tz database, which is a `monty-types` feature: `tzdb` reads the OS copy (`TZDIR`, `/usr/share/zoneinfo`)
@@ -307,7 +341,7 @@ let result = runner.run(vec![], ResourceTracker::default(), PrintWriter::Stdout)
 assert_eq!(result, MontyObject::tuple([MontyObject::int(2023), MontyObject::float(0.6394267984578837)]));
 ```
 
-Every pool session takes the same struct as `ReplConfig::os_policy` (see [the clock](../security.md#the-clock)).
+Every pool session takes the same struct as `ReplConfig::os_policy` (see [the clock](../security/architecture.md#the-clock)).
 A loaded dump keeps the policy it was taken under; call `MontyRepl::set_os_policy`, or `ReplProgress::set_os_policy`
 for a suspended dump, to apply your own, as pool workers do with the restoring checkout's policy.
 `os.urandom()` is the one call with no in-process answer: under `run` it raises `NotImplementedError`, under `start`
@@ -383,8 +417,12 @@ in-process, [`OsCall::resume`](../api/rust/monty.md#oscall) with
 A future answer raises `RuntimeError` at the `import`.
 Before type checking, `OsFunctionCall::ImportStubs` requests imported host modules the session has not asked about.
 Answer with a dict of [`ModuleStub`](../api/rust/monty-types.md#modulestub) names to `.pyi` sources,
-using `None` for missing stubs, or `NotHandled` for no stubs.
+using `None` for a host module without a stub, omitting unserved names, or returning `NotHandled` if none are served.
+The pool and worker enforce the [import-stub storage budget](../resource-limits.md#import-stubs).
 The session retains these stubs in its dumps.
+For a type-checked feed with mounts, `import_stubs` can instead ask for one module by name and search path (`OsFunctionCall::ImportTypeFile`).
+Read [`ImportArgs::candidates_with_stubs(true)`](../api/rust/monty-types.md#importargs) in order through [`Checkout::read_from_mounts`](../api/rust/monty-pool.md#checkout).
+Answer with the first `ModuleFile`, the first read `Error`, or `NotFound` if all candidates miss.
 
 [`FunctionCall`](../api/rust/monty.md#functioncall), [`OsCall`](../api/rust/monty.md#oscall), [`NameLookup`](../api/rust/monty.md#namelookup) and [`ResolveFutures`](../api/rust/monty.md#resolvefutures) expose `abort`, which raises a host-supplied
 [`MontyException`](../api/rust/monty-types.md#montyexception) uncatchably at the suspension point and unwinds the run with a traceback.
@@ -398,7 +436,7 @@ The free function `monty::dump` serializes a session — idle between feeds ([`S
 [`Dump::load`](../api/rust/monty.md#dump) restores it, in the same process or a different one.
 Both this method and direct serde deserialization require unmodified bytes from a trusted, compatible Monty producer.
 The caller must establish provenance and integrity; invalid snapshots have no correctness or availability guarantees.
-See [snapshot security](../security.md#deserializing-snapshots).
+See [snapshot security](../security/architecture.md#deserializing-snapshots).
 
 ```rust
 use monty::{Dump, MontyRepl, Session, SessionRef, dump};
@@ -434,6 +472,9 @@ assert_eq!(result, MontyObject::int(42));
 The peer reason is unverified text, and a disconnect does not establish whether the request ran.
 The display text includes that reason.
 `PoolError::Refused` identifies a server refusal before a session exists.
-Its details provide `retryable()` and `retry_after` (a `Duration` from `Retry-After`, capped at one hour), with no automatic retry.
+Its details provide `retryable()` and `retry_after` (a `Duration` from `Retry-After`, capped at one hour).
+The pool retries a refused checkout once when the server sends a single valid `Retry-After` of at most two seconds, whether or not the refusal is `retryable()`.
+The wait and retry dial share a five-second budget and respect the checkout and dial deadlines.
+A retry timeout returns the original `PoolError::Refused`.
 `PoolError::Connect` retains the status or transport error for other connection failures.
 `PoolError::Configuration` identifies invalid or incompatible settings, such as no finite `request_timeout` for a CPU-mode pool or server.

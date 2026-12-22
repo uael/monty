@@ -11,6 +11,8 @@ use strum::{Display, EnumString, FromRepr, IntoStaticStr, VariantNames};
 ///
 /// Uses strum derives for automatic `Display`, `FromStr`, and `IntoStaticStr` implementations.
 /// All variants serialize to lowercase (e.g., `Print` -> "print").
+/// Explicit discriminants are bytecode operands and identity codes; never change or reuse them.
+#[monty_macros::explicit_discriminants(checksum = 0x5058_1cb4_f223_a81a)]
 #[derive(
     Debug,
     Clone,
@@ -31,76 +33,76 @@ use strum::{Display, EnumString, FromRepr, IntoStaticStr, VariantNames};
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum BuiltinsFunctions {
-    Abs,
+    Abs = 0,
     // Aiter,
-    All,
+    All = 1,
     // Anext,
-    Any,
-    // Ascii,
-    Bin,
+    Any = 2,
+    // Ascii - appended below
+    Bin = 3,
     // bool - handled by Type enum
     // Breakpoint,
     // bytearray - handled by Type enum
     // bytes - handled by Type enum
-    // Callable - appended at the end, see below
-    Chr,
+    // Callable - appended below
+    Chr = 4,
     // Classmethod,
     // compile - appended below, out of alphabetical order
     // complex - handled by Type enum
     // Delattr,
     // dict - handled by Type enum
     // Dir,
-    Divmod,
-    Enumerate,
-    Filter,
+    Divmod = 5,
+    Enumerate = 6,
+    // Legacy bytecode operand; new programs resolve filter as a type.
+    Filter = 7,
     // float - handled by Type enum
     // Format - appended below
     // frozenset - handled by Type enum
-    Getattr,
-    // Globals - appended at the end, see below
-    Hasattr,
-    Hash,
+    Getattr = 8,
+    // Globals - appended below
+    Hasattr = 9,
+    Hash = 10,
     // Help,
-    Hex,
-    Id,
+    Hex = 11,
+    Id = 12,
     // Input,
     // int - handled by Type enum
-    Isinstance,
-    // Issubclass - appended at the end, see below
+    Isinstance = 13,
     // Iter - handled by Type enum
-    Len,
+    Len = 14,
     // list - handled by Type enum
-    Map,
-    Max,
+    // Legacy bytecode operand; new programs resolve map as a type.
+    Map = 15,
+    Max = 16,
     // memoryview - handled by Type enum
-    Min,
-    Next,
+    Min = 17,
+    Next = 18,
     // object - handled by Type enum
-    Oct,
-    Open,
-    Ord,
-    Pow,
-    Print,
+    Oct = 19,
+    Open = 20,
+    Ord = 21,
+    Pow = 22,
+    Print = 23,
     // Property,
     // range - handled by Type enum
-    Repr,
-    Reversed,
-    Round,
+    Repr = 24,
+    Reversed = 25,
+    Round = 26,
     // set - handled by Type enum
-    Setattr,
+    Setattr = 27,
     // Slice,
-    Sorted,
+    Sorted = 28,
     // Staticmethod,
     // str - handled by Type enum
-    Sum,
-    // Super,
+    Sum = 29,
+    // super - handled by Type enum
     // tuple - handled by Type enum
-    Type,
-    // Vars - appended at the end, see below
-    Zip,
+    Type = 30,
+    // Vars - appended below
+    Zip = 31,
     // __import__ - not planned
-    // Appended out of alphabetical order: the discriminant is emitted as a
-    // bytecode operand, so this list is append-only.
+    // These codes were assigned after the original alphabetical block.
     /// `object.__setattr__(obj, name, value)` — the write that bypasses a
     /// class's attribute hooks, reached only through `object`. Its name is not
     /// an identifier, so it can never resolve as a bare global.
@@ -110,24 +112,48 @@ pub enum BuiltinsFunctions {
     /// different boundary (JSON vs. `Display`/`FromStr`) and must agree.
     #[strum(serialize = "object.__setattr__")]
     #[serde(rename = "object.__setattr__")]
-    ObjectSetattr,
+    ObjectSetattr = 32,
     /// `format(value, format_spec='')`, appended after [`Self::ObjectSetattr`].
-    Format,
+    Format = 33,
     /// `eval(source, /, globals=None, locals=None)`, appended after [`Self::Format`].
-    Eval,
+    Eval = 34,
     /// `exec(source, /, globals=None, locals=None, *, closure=None)`, appended after [`Self::Eval`].
-    Exec,
+    Exec = 35,
     /// `locals()`, appended after [`Self::Exec`].
-    Locals,
-    /// `issubclass(cls, classinfo)`, appended after [`Self::Locals`].
-    Issubclass,
-    /// `callable(object)`, appended after [`Self::Issubclass`].
-    Callable,
-    /// `globals()`, appended after [`Self::Callable`].
-    Globals,
-    /// `compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1)`,
-    /// appended after [`Self::Globals`].
-    Compile,
-    /// `vars(object=...)`, appended after [`Self::Compile`].
-    Vars,
+    Locals = 36,
+    /// `issubclass(class, classinfo)`, appended after [`Self::Locals`].
+    Issubclass = 37,
+    /// `object.__new__(cls, /, *args, **kwargs)`, reached through `object` or `super()`.
+    #[strum(serialize = "object.__new__")]
+    #[serde(rename = "object.__new__")]
+    ObjectNew = 38,
+    /// `object.__init__(self, /, *args, **kwargs)`, reached through `object` or `super()`.
+    #[strum(serialize = "object.__init__")]
+    #[serde(rename = "object.__init__")]
+    ObjectInit = 39,
+    /// `object.__init_subclass__(cls, /, **kwargs)`, run after a class statement.
+    #[strum(serialize = "object.__init_subclass__")]
+    #[serde(rename = "object.__init_subclass__")]
+    ObjectInitSubclass = 40,
+    /// `type.mro(cls, /)`, a class's method resolution order as a list.
+    #[strum(serialize = "type.mro")]
+    #[serde(rename = "type.mro")]
+    TypeMro = 41,
+    /// Delete an attribute, including descriptor deletion.
+    Delattr = 42,
+    /// `ascii(obj, /)`, returns an ASCII-only representation of an object.
+    Ascii = 43,
+    /// `callable(obj, /)`, checks whether an object appears callable.
+    Callable = 44,
+    // The uael/monty fork numbers its own functions down from 255, so upstream's growth never meets them.
+    /// `BaseException.__init__(self, /, *args)`, reached through `super()` in an exception class.
+    #[strum(serialize = "BaseException.__init__")]
+    #[serde(rename = "BaseException.__init__")]
+    BaseExceptionInit = 255,
+    /// `vars([object], /)`, the namespace of a module, a class or an instance.
+    Vars = 254,
+    /// `compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1)`.
+    Compile = 253,
+    /// `globals()`, the global namespace of the calling frame.
+    Globals = 252,
 }

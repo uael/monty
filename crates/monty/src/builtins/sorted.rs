@@ -3,12 +3,28 @@
 use crate::{
     args::ArgValues,
     bytecode::{CallResult, VM},
-    exception_private::{ExcType, ExcTypeExt, RunResult},
-    heap::{DropGuard, DropWithContext, HeapData},
+    exception_private::{ExcType, ExcTypeExt, RunError, RunResult},
+    heap::{DropGuard, DropWithContext, HeapReader},
+    resource_checks::check_estimated_size,
     sorting::{parse_sort_args, sort_by_key, sort_values},
-    types::{List, iter::collect_owned_iterable},
-    value::Value,
+    types::{List, iter::collect_owned_iterable, sequence::SequenceItems},
+    value::{VALUE_SIZE, Value},
 };
+
+fn clone_items_with_checks(
+    items: SequenceItems<'_>,
+    heap: &HeapReader<'_>,
+) -> Result<Vec<Value>, Box<(Vec<Value>, RunError)>> {
+    let len = items.len();
+    if let Err(e) = check_estimated_size(len.saturating_mul(VALUE_SIZE), heap.tracker()) {
+        return Err(Box::new((Vec::new(), e.into())));
+    }
+    let mut cloned = Vec::with_capacity(len);
+    if let Err(err) = items.extend_cloned(&mut cloned, heap) {
+        return Err(Box::new((cloned, err)));
+    }
+    Ok(cloned)
+}
 
 /// Implementation of the sorted() builtin function.
 ///
@@ -33,11 +49,25 @@ pub fn builtin_sorted(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult>
     }
     let iterable = pos_iter.next().expect("checked pos_count == 1");
 
-    let items: Vec<_> = match collect_owned_iterable(iterable, vm) {
-        Ok(items) => items,
-        Err(err) => {
-            kwargs.drop_with(vm);
-            return Err(err);
+    let items = if let Some(items) = SequenceItems::from_value(&iterable, vm.heap) {
+        let res = clone_items_with_checks(items, vm.heap);
+        iterable.drop_with(vm);
+        match res {
+            Ok(items) => items,
+            Err(boxed) => {
+                let (partial, err) = *boxed;
+                partial.drop_with(vm);
+                kwargs.drop_with(vm);
+                return Err(err);
+            }
+        }
+    } else {
+        match collect_owned_iterable(iterable, vm) {
+            Ok(items) => items,
+            Err(err) => {
+                kwargs.drop_with(vm);
+                return Err(err);
+            }
         }
     };
     let mut items_guard = DropGuard::new(items, vm);
@@ -51,12 +81,11 @@ pub fn builtin_sorted(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult>
     let (key, reverse) = parse_sort_args(sort_args, vm)?;
     if let Some(key) = key {
         let (items, vm) = items_guard.into_parts();
-        let items = Value::Ref(vm.heap.allocate(HeapData::List(List::new(items))));
+        let items = List::allocate(items, vm.heap);
         return sort_by_key(items, key, reverse, Value::None, vm);
     }
     sort_values(items, reverse, vm)?;
 
     let (items, vm) = items_guard.into_parts();
-    let heap_id = vm.heap.allocate(HeapData::List(List::new(items)));
-    Ok(CallResult::Value(Value::Ref(heap_id)))
+    Ok(CallResult::Value(List::allocate(items, vm.heap)))
 }

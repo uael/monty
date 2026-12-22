@@ -1,107 +1,47 @@
-//! Implementation of the map() builtin function.
+//! Argument binding for the lazy map iterator.
 
 use crate::{
     args::{ArgValues, FromArgs},
-    builtins::{Builtins, BuiltinsFunctions},
     bytecode::{CallResult, VM},
+    defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunResult},
-    frozen::FrozenFunction,
-    heap::DropWithContext,
-    types::{BuiltinType, allocate_tuple, tuple::TupleVec},
+    heap::{DropGuard, DropWithContext},
+    types::{PyTrait, map_filter::MapFilter},
     value::Value,
 };
 
-/// The loop of `map()`, which runs on the VM's own loop as a frame of its own.
-///
-/// So the function, the reads of the iterables and a generator among them all
-/// step there, and a call to the host in any of them suspends the run. The
-/// iterators are all made before the first call, as CPython makes them.
-pub(crate) const MAP_SOURCE: &str = r"
-def __monty_map(function, first, rest, iter_, next_, stop_iteration):
-    out = []
-    if not rest:
-        for item in first:
-            out.append(function(item))
-        return out
-    iterators = [iter_(first)]
-    for iterable in rest:
-        iterators.append(iter_(iterable))
-    while True:
-        args = []
-        for iterator in iterators:
-            try:
-                args.append(next_(iterator))
-            except stop_iteration:
-                return out
-        out.append(function(*args))
-";
-
-/// Implementation of the map() builtin function.
-///
-/// Applies a function to every item of one or more iterables and returns a list of results.
-/// With multiple iterables, stops when the shortest iterable is exhausted.
-/// The loop is [`MAP_SOURCE`], a frame on the VM's own loop, so the function may call the host.
-///
-/// Note: In Python this returns an iterator, but we return a list for simplicity.
-/// Note: The `strict=` parameter is not yet supported.
-///
-/// Examples:
-/// ```python
-/// map(abs, [-1, 0, 1, 2])           # [1, 0, 1, 2]
-/// map(pow, [2, 3], [3, 2])          # [8, 9]
-/// map(str, [1, 2, 3])               # ['1', '2', '3']
-/// ```
+/// Binds `map(function, iterable, *iterables, strict=False)` without consuming any source.
 pub fn builtin_map(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
-    // CPython's map() uses a bespoke arity message
-    // (`map() must have at least two arguments.`) rather than the generic
-    // "missing N required positional arguments" wording the macro would
-    // otherwise produce. Pre-check before delegating to MapArgs so we
-    // match byte-for-byte; cleanup is handled by the early-return drop.
-    //
-    // Only fire the arity check when no kwargs are present — otherwise
-    // `map(abs, bogus=1)` would report the arity error when CPython reports
-    // the unknown-kwarg error. Delegating to the macro produces the
-    // correct `got an unexpected keyword argument` message instead.
-    let kwargs_empty = match &args {
-        ArgValues::Kwargs(kwargs) => kwargs.is_empty(),
-        ArgValues::ArgsKargs { kwargs, .. } => kwargs.is_empty(),
-        _ => true,
+    let keyword_count = match &args {
+        ArgValues::Kwargs(kwargs) | ArgValues::ArgsKargs { kwargs, .. } => kwargs.len(),
+        _ => 0,
     };
-    if args.count() < 2 && kwargs_empty {
-        args.drop_with(vm.heap);
+    if keyword_count > 1 {
+        args.drop_with(vm);
+        return Err(ExcType::type_error_method_at_most("map", 1, keyword_count, true));
+    }
+    let MapArgs { args, strict } = MapArgs::from_args(args, vm)?;
+    let mut sources = DropGuard::new(args, vm);
+    let strict = {
+        let vm = sources.ctx();
+        defer_drop!(strict, vm);
+        strict.py_bool_sync(vm)?
+    };
+    // CPython validates keywords and truth-tests strict before its bespoke positional arity check.
+    if sources.as_parts().0.len() < 2 {
         return Err(ExcType::type_error_map_arity());
     }
-    let MapArgs {
-        function,
-        first_iterable,
-        extra_iterables,
-    } = MapArgs::from_args(args, vm)?;
-    let rest = allocate_tuple(TupleVec::from_vec(extra_iterables), vm.heap);
-    vm.call_frozen_exact(
-        FrozenFunction::Map,
-        [
-            function,
-            first_iterable,
-            rest,
-            Value::Builtin(Builtins::Type(BuiltinType::Iterator)),
-            Value::Builtin(Builtins::Function(BuiltinsFunctions::Next)),
-            Value::Builtin(Builtins::ExcType(ExcType::StopIteration)),
-        ],
-    )
+    let (mut iterables, vm) = sources.into_parts();
+    let function = iterables.remove(0);
+    MapFilter::new_map(function, iterables, strict, vm)
 }
 
-/// Argument shape for `map(function, iterable, *iterables)`.
-///
-/// `function` and the first `iterable` are required; any further iterables
-/// are collected by `extra_iterables`. `map` doesn't accept kwargs, so the
-/// macro's default unknown-kwarg error path is exactly what we want.
+/// Binds keywords before the custom positional-arity check and source acquisition.
 #[derive(FromArgs)]
 #[from_args(name = "map")]
 struct MapArgs {
-    #[from_args(pos_only)]
-    function: Value,
-    #[from_args(pos_only)]
-    first_iterable: Value,
     #[from_args(varargs)]
-    extra_iterables: Vec<Value>,
+    args: Vec<Value>,
+    #[from_args(kw_only, default = Value::Bool(false))]
+    strict: Value,
 }

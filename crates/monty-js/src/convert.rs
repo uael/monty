@@ -27,16 +27,24 @@
 //! - `ClassInstance` → `{ __monty_type__: 'ClassInstance', type, instanceId, attrs }`
 //! - `Module` ↔ `{ __monty_type__: 'Module', name, id, attrs }`
 //! - `FileHandle` ↔ `{ __monty_type__: 'FileHandle', path, mode, position }`
+//! - `StatResult` ← `{ __monty_type__: 'StatResult', st_mode, ..., st_ctime }`
+//! - `NamedTuple` ← `{ __monty_type__: 'NamedTuple', typeName, fieldNames, values }`
 //! - `Complex` ↔ `{ __monty_type__: 'Complex', real, imag }`
 //! - `Decimal` ↔ `{ __monty_type__: 'Decimal', value }`, `value` being `str(d)`
 //! - `Repr` → plain `string`
 //! - `Cycle` → placeholder `string`
 #![expect(unsafe_code, reason = "napi API is unsafe")]
 
-use std::{borrow::Cow, collections::HashMap, ptr, vec::IntoIter};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ptr,
+    time::{Duration, Instant},
+    vec::IntoIter,
+};
 
 use monty_types::{
-    unstable::{self, ClassTypeNode, MontyGraph, MontyNode, NodeId},
+    unstable::{self, ClassEq, ClassHash, ClassTypeNode, MontyGraph, MontyNode, NodeId},
     BuiltinsFunctions, ExcType, FileMode, MontyComplex, MontyDate, MontyDateTime, MontyFileHandle, MontyObject,
     MontyTime, MontyTimeDelta, MontyTimeZone, MontyType, MontyUuid,
 };
@@ -48,6 +56,16 @@ const JS_SAFE_INT_MIN: i64 = -(1_i64 << 53);
 const JS_SAFE_INT_MAX: i64 = 1_i64 << 53;
 const JS_MAX_SAFE_POSITION: u64 = (1_u64 << 53) - 1;
 const JS_MAX_SAFE_POSITION_F64: f64 = 9_007_199_254_740_991.0;
+
+/// Insert time every arena may spend on `Map` and `Set` keys, whatever its size.
+const INSERT_TIME_FLOOR: Duration = Duration::from_millis(250);
+/// Insert time each `Map` or `Set` key adds to its arena's allowance.
+const INSERT_TIME_PER_KEY: Duration = Duration::from_micros(1);
+/// Keys inserted between clock reads, so timing stays cheap next to the inserts.
+const INSERT_CHECK_INTERVAL: u32 = 256;
+/// The error message for a value whose keys exceed the insert budget, matching the WASM decoder.
+const INSERT_BUDGET_EXCEEDED: &str =
+    "dict and set keys took too long to insert on the host, likely from hash collisions";
 
 /// Wrapper letting `monty_to_js` return a dynamically typed JS value from a
 /// napi function.
@@ -80,8 +98,9 @@ impl<'e> DecodedArena<'e> {
     /// Decodes every node of `graph`.
     pub fn new(graph: &MontyGraph, env: &'e Env) -> Result<Self> {
         let mut built = Vec::with_capacity(graph.len());
+        let mut budget = InsertBudget::default();
         for node in graph.nodes() {
-            let value = decode_node(node, graph, &built, env)?;
+            let value = decode_node(node, graph, &built, &mut budget, env)?;
             built.push(value);
         }
         Ok(Self { built })
@@ -95,7 +114,13 @@ impl<'e> DecodedArena<'e> {
 }
 
 /// Converts one node; every child id is lower, so already in `built`.
-fn decode_node<'e>(node: &MontyNode, graph: &MontyGraph, built: &[Unknown<'e>], env: &'e Env) -> Result<Unknown<'e>> {
+fn decode_node<'e>(
+    node: &MontyNode,
+    graph: &MontyGraph,
+    built: &[Unknown<'e>],
+    budget: &mut InsertBudget,
+    env: &'e Env,
+) -> Result<Unknown<'e>> {
     let child = |id: &NodeId| built[id.index()];
     let children = |ids: &[NodeId]| ids.iter().map(child).collect::<Vec<_>>();
     match node {
@@ -114,8 +139,8 @@ fn decode_node<'e>(node: &MontyNode, graph: &MontyGraph, built: &[Unknown<'e>], 
         MontyNode::Tuple(items) => create_js_tuple(&children(items), env),
         // NamedTuple is converted to a tuple (loses named access in JS)
         MontyNode::NamedTuple { values, .. } => create_js_tuple(&children(values), env),
-        MontyNode::Dict(pairs) => create_js_map(pairs.iter().map(|(k, v)| (child(k), child(v))), env),
-        MontyNode::Set(items) | MontyNode::FrozenSet(items) => create_js_set(&children(items), env),
+        MontyNode::Dict(pairs) => create_js_map(pairs.iter().map(|(k, v)| (child(k), child(v))), budget, env),
+        MontyNode::Set(items) | MontyNode::FrozenSet(items) => create_js_set(&children(items), budget, env),
         MontyNode::Exception { exc_type, arg } => create_js_exception(*exc_type, arg.as_deref(), env),
         MontyNode::Date(date) => create_js_date(date, env),
         MontyNode::DateTime(datetime) => create_js_datetime(datetime, env),
@@ -252,12 +277,19 @@ fn create_js_tuple<'e>(items: &[Unknown<'e>], env: &'e Env) -> Result<Unknown<'e
 /// - Non-string key types (numbers, booleans, etc.)
 /// - Insertion order
 /// - Proper equality semantics for keys
-fn create_js_map<'e>(pairs: impl Iterator<Item = (Unknown<'e>, Unknown<'e>)>, env: &'e Env) -> Result<Unknown<'e>> {
+fn create_js_map<'e>(
+    pairs: impl Iterator<Item = (Unknown<'e>, Unknown<'e>)>,
+    budget: &mut InsertBudget,
+    env: &'e Env,
+) -> Result<Unknown<'e>> {
     let map = new_js_map(env)?;
     let set_method: Unknown = map.get_named_property("set")?;
+    let mut timer = budget.start();
     for (js_key, js_value) in pairs {
         call_method_2_args(env.raw(), map.raw(), set_method.raw(), js_key.raw(), js_value.raw())?;
+        timer.tick()?;
     }
+    timer.finish()?;
     map.into_unknown(env)
 }
 
@@ -292,16 +324,91 @@ fn call_method_2_args(
 }
 
 /// Creates a native JS Set from already-decoded items.
-fn create_js_set<'e>(items: &[Unknown<'e>], env: &'e Env) -> Result<Unknown<'e>> {
+fn create_js_set<'e>(items: &[Unknown<'e>], budget: &mut InsertBudget, env: &'e Env) -> Result<Unknown<'e>> {
     let global = env.get_global()?;
     let set_constructor: Function<()> = global.get_named_property("Set")?;
     let set: Object<'e> = set_constructor.new_instance(())?.coerce_to_object()?;
 
     let add_method: Function = set.get_named_property("add")?;
+    let mut timer = budget.start();
     for item in items {
         add_method.apply(set, *item)?;
+        timer.tick()?;
     }
+    timer.finish()?;
     set.into_unknown(env)
+}
+
+/// Bounds the time one arena spends inserting `Map` and `Set` keys.
+///
+/// JS engines hash numbers and BigInts without a secret seed (V8 hashes a BigInt
+/// by its low 64 bits), so the sandbox can pick keys that share one bucket and make
+/// each insert walk every earlier key: O(n²) on the host. Engines expose no hashes,
+/// so this bounds time instead, at [`INSERT_TIME_FLOOR`] plus [`INSERT_TIME_PER_KEY`] per key.
+#[derive(Default)]
+struct InsertBudget {
+    /// Insert time charged so far.
+    spent: Duration,
+    /// Keys inserted so far, each widening the allowance.
+    keys: u32,
+}
+
+impl InsertBudget {
+    /// Starts timing one container's inserts.
+    fn start(&mut self) -> InsertTimer<'_> {
+        InsertTimer {
+            budget: self,
+            start: Instant::now(),
+            pending: 0,
+        }
+    }
+
+    /// Charges `elapsed` for `keys` inserts, failing once the arena exceeds its allowance.
+    fn charge(&mut self, elapsed: Duration, keys: u32) -> Result<()> {
+        self.spent += elapsed;
+        self.keys = self.keys.saturating_add(keys);
+        if self.spent > INSERT_TIME_FLOOR + INSERT_TIME_PER_KEY.saturating_mul(self.keys) {
+            Err(Error::from_reason(INSERT_BUDGET_EXCEEDED))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Times one container's inserts in batches of [`INSERT_CHECK_INTERVAL`].
+///
+/// Call [`InsertTimer::finish`] after the last insert: dropping it charges nothing.
+struct InsertTimer<'b> {
+    budget: &'b mut InsertBudget,
+    /// When the current batch started.
+    start: Instant,
+    /// Inserts in the current batch.
+    pending: u32,
+}
+
+impl InsertTimer<'_> {
+    /// Records one insert, charging the batch once it is full.
+    fn tick(&mut self) -> Result<()> {
+        self.pending += 1;
+        if self.pending == INSERT_CHECK_INTERVAL {
+            self.flush()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Charges the final, partial batch.
+    fn finish(mut self) -> Result<()> {
+        self.flush()
+    }
+
+    /// Charges the current batch and starts the next.
+    fn flush(&mut self) -> Result<()> {
+        self.budget.charge(self.start.elapsed(), self.pending)?;
+        self.start = Instant::now();
+        self.pending = 0;
+        Ok(())
+    }
 }
 
 /// Creates a JS object representing Ellipsis: `{ __monty_type__: 'Ellipsis' }`.
@@ -827,6 +934,55 @@ impl<'e> GraphEncoder<'e> {
                     Ok((Pending::Module { name, id }, children))
                 });
             }
+            "StatResult" => {
+                let ids = [
+                    self.push_stat_int(&obj, "st_mode", true)?,
+                    self.push_stat_int(&obj, "st_ino", false)?,
+                    self.push_stat_int(&obj, "st_dev", false)?,
+                    self.push_stat_int(&obj, "st_nlink", true)?,
+                    self.push_stat_int(&obj, "st_uid", false)?,
+                    self.push_stat_int(&obj, "st_gid", false)?,
+                    self.push_stat_int(&obj, "st_size", true)?,
+                    self.push_stat_float(&obj, "st_atime")?,
+                    self.push_stat_float(&obj, "st_mtime")?,
+                    self.push_stat_float(&obj, "st_ctime")?,
+                ];
+                MontyNode::NamedTuple {
+                    type_name: "StatResult".to_owned(),
+                    field_names: STAT_RESULT_FIELDS.iter().map(|&name| name.to_owned()).collect(),
+                    values: ids.to_vec(),
+                }
+            }
+            "NamedTuple" => {
+                return self.enter(obj, |_| {
+                    let type_name = get_required_string_property(&obj, "typeName", "NamedTuple")?;
+                    if type_name.is_empty() {
+                        return Err(Error::from_reason("NamedTuple typeName must be a non-empty string"));
+                    }
+                    let field_names = js_string_array_property(&obj, "fieldNames", "NamedTuple")?;
+                    let mut seen_fields = HashSet::new();
+                    for field in &field_names {
+                        if field.is_empty() {
+                            return Err(Error::from_reason(
+                                "NamedTuple fieldNames entries must be non-empty strings",
+                            ));
+                        }
+                        if !seen_fields.insert(field.as_str()) {
+                            return Err(Error::from_reason(
+                                "NamedTuple fieldNames must not contain duplicate field names",
+                            ));
+                        }
+                    }
+                    let values_obj = get_array_property(&obj, "values", "NamedTuple", "an array")?;
+                    let children = js_array_items(&values_obj)?;
+                    if field_names.len() != children.len() {
+                        return Err(Error::from_reason(
+                            "NamedTuple fieldNames and values must have the same length",
+                        ));
+                    }
+                    Ok((Pending::NamedTuple { type_name, field_names }, children))
+                });
+            }
             _ => return Err(Error::from_reason(format!("Unknown Monty marker type: {monty_type}"))),
         };
         Ok(self.leaf(node))
@@ -835,6 +991,76 @@ impl<'e> GraphEncoder<'e> {
     /// Pushes a leaf node.
     fn leaf(&mut self, node: MontyNode) -> Step<'e> {
         Step::Done(self.graph.push(node))
+    }
+
+    /// Reads an integer field from a `StatResult` marker and pushes it as `Int` or `BigInt`.
+    fn push_stat_int(&mut self, obj: &Object<'e>, name: &str, non_negative: bool) -> Result<NodeId> {
+        if !obj.has_named_property(name)? {
+            return Err(Error::from_reason(format!(
+                "StatResult {name} must be a safe integer or bigint"
+            )));
+        }
+        let value: Unknown<'e> = obj.get_named_property(name)?;
+        let node = match value.get_type()? {
+            ValueType::Number => {
+                let num = value.coerce_to_number()?.get_double()?;
+                if !num.is_finite()
+                    || num.fract() != 0.0
+                    || num <= (JS_SAFE_INT_MIN as f64)
+                    || num >= (JS_SAFE_INT_MAX as f64)
+                {
+                    return Err(Error::from_reason(format!(
+                        "StatResult {name} must be a safe integer or bigint"
+                    )));
+                }
+                #[expect(clippy::cast_possible_truncation, reason = "verified finite safe integer")]
+                let int = num as i64;
+                if non_negative && int < 0 {
+                    return Err(Error::from_reason(format!("StatResult {name} must be non-negative")));
+                }
+                MontyNode::Int(int)
+            }
+            ValueType::BigInt => {
+                let bigint = BigInt::from_unknown(value)?;
+                if non_negative && bigint.sign_bit {
+                    return Err(Error::from_reason(format!("StatResult {name} must be non-negative")));
+                }
+                let mut bi = NumBigInt::from(0u64);
+                for &word in bigint.words.iter().rev() {
+                    bi <<= 64;
+                    bi |= NumBigInt::from(word);
+                }
+                if bigint.sign_bit {
+                    bi = -bi;
+                }
+                match i64::try_from(&bi) {
+                    Ok(i) => MontyNode::Int(i),
+                    Err(_) => MontyNode::BigInt(bi),
+                }
+            }
+            _ => {
+                return Err(Error::from_reason(format!(
+                    "StatResult {name} must be a safe integer or bigint"
+                )));
+            }
+        };
+        Ok(self.graph.push(node))
+    }
+
+    /// Reads a timestamp field from a `StatResult` marker and always pushes it as a Python `float`.
+    fn push_stat_float(&mut self, obj: &Object<'e>, name: &str) -> Result<NodeId> {
+        if !obj.has_named_property(name)? {
+            return Err(Error::from_reason(format!("StatResult {name} must be a finite number")));
+        }
+        let value: Unknown<'e> = obj.get_named_property(name)?;
+        if value.get_type()? != ValueType::Number {
+            return Err(Error::from_reason(format!("StatResult {name} must be a finite number")));
+        }
+        let num = value.coerce_to_number()?.get_double()?;
+        if !num.is_finite() {
+            return Err(Error::from_reason(format!("StatResult {name} must be a finite number")));
+        }
+        Ok(self.graph.push(MontyNode::Float(num)))
     }
 
     /// Opens a frame for a container, unless it is memoized: a finished one
@@ -913,6 +1139,11 @@ impl<'e> GraphEncoder<'e> {
                 name,
                 id,
                 attrs: id_pairs(&ids),
+            },
+            Pending::NamedTuple { type_name, field_names } => MontyNode::NamedTuple {
+                type_name,
+                field_names,
+                values: ids,
             },
         };
         let attr_less_class = match &node {
@@ -1023,6 +1254,11 @@ enum Pending {
         name: String,
         id: MontyUuid,
     },
+    /// Children are the positional field values, in `field_names` order.
+    NamedTuple {
+        type_name: String,
+        field_names: Vec<String>,
+    },
 }
 
 /// The fields of a plain `classType` object other than its attrs.
@@ -1052,6 +1288,10 @@ impl ClassHeader {
             host_defined: self.host_defined,
             is_dataclass: self.is_dataclass,
             attrs,
+            // JS proxies compare by reference, and the sandbox reads no rule
+            // for a class it receives, so none is sent.
+            eq: ClassEq::Identity,
+            hash: ClassHash::Identity,
         }))
     }
 }
@@ -1216,6 +1456,44 @@ fn get_required_string_property(obj: &Object, name: &str, marker: &str) -> Resul
     } else {
         Err(Error::from_reason(format!("{marker} {name} must be a string")))
     }
+}
+
+const STAT_RESULT_FIELDS: &[&str] = &[
+    "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+];
+
+/// Reads a required JS Array property from a marked object.
+fn get_array_property<'e>(obj: &Object<'e>, name: &str, marker: &str, expected: &str) -> Result<Object<'e>> {
+    let bad = || Error::from_reason(format!("{marker} {name} must be {expected}"));
+    if !obj.has_named_property(name)? {
+        return Err(bad());
+    }
+    let value: Unknown<'e> = obj.get_named_property(name)?;
+    if value.get_type()? != ValueType::Object {
+        return Err(bad());
+    }
+    let arr = value.coerce_to_object()?;
+    if !arr.is_array()? {
+        return Err(bad());
+    }
+    Ok(arr)
+}
+
+/// Reads a required JS Array of strings from a marked object without coercion.
+fn js_string_array_property(obj: &Object<'_>, name: &str, marker: &str) -> Result<Vec<String>> {
+    let arr = get_array_property(obj, name, marker, "an array of strings")?;
+    let length: u32 = arr.get_named_property("length")?;
+    let mut strings = Vec::new();
+    for i in 0..length {
+        let elem: Unknown = arr.get_element(i)?;
+        if elem.get_type()? != ValueType::String {
+            return Err(Error::from_reason(format!(
+                "{marker} {name} must be an array of strings"
+            )));
+        }
+        strings.push(elem.coerce_to_string()?.into_utf8()?.into_owned()?);
+    }
+    Ok(strings)
 }
 
 /// Helper to get an optional string property from a JS object.
