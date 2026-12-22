@@ -75,6 +75,8 @@ A body that awaits nothing runs at once, as without the flag.
     CPython 3.15 also accepts a `frozendict` with a `__builtins__` entry; Monty does not implement `frozendict`.
 - `locals` defaults to `None`, using `globals` when an explicit globals dict is passed, or the caller's locals otherwise.
     Non-`None` values must be a `dict`; CPython accepts any mapping.
+    In a class body, implicit locals must also be a `dict`. If `__prepare__` returns a different mapping,
+    `eval(source)` and `exec(source)` raise `NotImplementedError`.
 
 ## Namespace divergences
 
