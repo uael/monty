@@ -28,6 +28,7 @@ use crate::{
 /// Identifies an internal implementation with one authoritative source definition.
 /// Qualified names persist in dumps; the registry uses compact enum keys at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 pub(crate) enum FrozenFunction {
     /// Prepare a class namespace and call the metaclass after the body returns.
     #[serde(rename = "builtins.__build_class__")]
@@ -181,12 +182,12 @@ impl FrozenFunction {
     fn compile(self, interns: &Interns) -> RunResult<(FunctionId, CompileInterns<'_>)> {
         let mut overlay = CompileInterns::new(interns);
         let index = overlay.functions_len();
+        let id = overlay.next_function_id();
         let source = match self {
             Self::MetaclassNew => type_::METACLASS_NEW_SOURCE,
             Self::BuildClass => type_::BUILD_CLASS_SOURCE,
             Self::ForIter => {
-                let id = compile_iteration_catcher(&mut overlay)?;
-                return Ok((id, overlay));
+                return Ok((compile_iteration_catcher(&mut overlay), overlay));
             }
             Self::FunctoolsReduce => functools::REDUCE_SOURCE,
             Self::Iter => iter::ITER_SOURCE,
@@ -248,8 +249,6 @@ impl FrozenFunction {
             1,
             "frozen source must take its dependencies as arguments"
         );
-        // Successful compilation checked the bytecode's function-ID limit.
-        let id = FunctionId::from_index(u16::try_from(index).expect("compiled function ID fits u16"));
         Ok((id, overlay))
         // drop-lint: ignore drop intern::compile::CompileInterns<'_> — TODO: triage refcount finding.
     }
@@ -362,5 +361,29 @@ pub(crate) fn call_helper(function: FrozenFunctions, args: ArgValues, vm: &mut V
         FrozenFunctions::OrderByKeys => sorting::call_order_by_keys(args, vm).map(CallResult::Value),
         FrozenFunctions::RestoreSorted => list::call_restore_sorted(args, vm).map(CallResult::Value),
         FrozenFunctions::KeyWins => min_max::call_key_wins(args, vm).map(CallResult::Value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::VariantArray;
+
+    use super::*;
+
+    /// A session publishes an implementation among all the functions that it ever compiled, so one that a
+    /// long session needs for the first time compiles past a `u16` of them.
+    #[test]
+    fn each_implementation_compiles_past_u16_functions() {
+        let interns = Interns::new("");
+        let mut overlay = CompileInterns::new(&interns);
+        for _ in 0..=u16::MAX {
+            compile_iteration_catcher(&mut overlay);
+        }
+        overlay.commit();
+        for function in FrozenFunction::VARIANTS {
+            let next = CompileInterns::new(&interns).functions_len();
+            let id = function.resolve(&interns).expect("the implementation compiles");
+            assert_eq!(id.index(), next, "{function:?}");
+        }
     }
 }

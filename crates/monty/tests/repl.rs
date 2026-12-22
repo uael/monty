@@ -172,13 +172,13 @@ fn dump_header_rejects_incompatible_data() {
 #[test]
 fn dump_rejects_transient_gc_colors() {
     // A string built at runtime is a heap entry whose text appears nowhere else in
-    // the dump; the entry's `color` field follows it. The heap must hold no
-    // `Value::Ref`: rejected entries are dropped without `Heap::drop`'s cleanup,
-    // which `memory-model-checks` reports as a refcount bug.
+    // the dump; the entry's `color` field follows it. The list holds a reference to it,
+    // which `memory-model-checks` reports when a refused snapshot leaves its entries to
+    // drop without the cleanup of a dropped heap.
     const MARKER: &[u8] = b"gc-color-marker-12345";
     // `color` is serialized as key `C`, `Black` as `B`, `Gray`/`White` as `G`/`W`.
     const BLACK: &[u8] = b"\x61C\x61B";
-    let bytes = dump_repl("s = 'gc-color-marker-' + str(12345)");
+    let bytes = dump_repl("s = ['gc-color-marker-' + str(12345)]");
     let after_marker = offset_of(&bytes, MARKER) + MARKER.len();
     let color = after_marker + offset_of(&bytes[after_marker..], BLACK) + b"\x61C".len();
     assert!(Dump::load(&bytes).is_ok());
@@ -911,6 +911,37 @@ fn repl_session_past_u16_interned_strings_compiles_new_names() {
 /// new function, fed directly and through `exec`, after a dump round trip.
 #[test]
 fn repl_session_past_u16_functions_makes_new_functions() {
+    let mut repl = repl_past_u16_functions();
+    let code = "def fresh():\n    return 7\nns = {}\nexec('def made():\\n    return 8\\nr = made()', ns)\n\
+                (fresh(), ns['r'], (lambda: 9)())";
+    assert_eq!(
+        feed_run_print(&mut repl, code).unwrap(),
+        MontyObject::tuple([MontyObject::int(7), MontyObject::int(8), MontyObject::int(9)])
+    );
+}
+
+/// The session keeps the internal functions that its builtins run among its own, each compiled at
+/// its first use, so a long session still compiles the one that sorts by a key.
+#[test]
+fn repl_session_past_u16_functions_compiles_a_builtin() {
+    let mut repl = repl_past_u16_functions();
+    assert_eq!(
+        feed_run_print(&mut repl, "repr(sorted([1, 3, 2], key=lambda one: -one))").unwrap(),
+        MontyObject::string("[3, 2, 1]")
+    );
+}
+
+/// As for a builtin, for the internal function that a loop puts under a generator that it advances.
+#[test]
+fn repl_session_past_u16_functions_loops_over_a_generator() {
+    let mut repl = repl_past_u16_functions();
+    let code =
+        "def steps():\n    yield 1\n    yield 2\nseen = []\nfor step in steps():\n    seen.append(step)\nrepr(seen)";
+    assert_eq!(feed_run_print(&mut repl, code).unwrap(), MontyObject::string("[1, 2]"));
+}
+
+/// A session that compiled more functions than a `u16` counts, after a dump round trip.
+fn repl_past_u16_functions() -> MontyRepl {
     let (mut repl, _) = init_repl("");
     for snippet in 0..66 {
         let mut code = format!("def fill_{snippet}():\n");
@@ -927,14 +958,7 @@ fn repl_session_past_u16_functions_makes_new_functions() {
         functions > usize::from(u16::MAX) + 1,
         "the session holds only {functions} functions"
     );
-
-    let mut repl = round_trip_repl(&repl);
-    let code = "def fresh():\n    return 7\nns = {}\nexec('def made():\\n    return 8\\nr = made()', ns)\n\
-                (fresh(), ns['r'], (lambda: 9)())";
-    assert_eq!(
-        feed_run_print(&mut repl, code).unwrap(),
-        MontyObject::tuple([MontyObject::int(7), MontyObject::int(8), MontyObject::int(9)])
-    );
+    round_trip_repl(&repl)
 }
 
 #[test]

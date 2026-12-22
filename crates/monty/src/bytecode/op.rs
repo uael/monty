@@ -10,6 +10,11 @@
 //! - `W` suffix, 2 bytes (u16/i16): `LoadLocalW`, `Jump`, `LoadConst`
 //! - Compound (multiple operands): `CallFunctionKw` (u8 + u8), `MakeClosure` (u16 + u8 + u8),
 //!   `LoadName` (u16 + u16 + u8)
+//!
+//! A `name` operand is a u16 index into the name table of the code object that holds the
+//! instruction (`Code::name`), never a session `StringId`, and a `function` operand is a u16
+//! index into its function table (`Code::function`), never a session `FunctionId`: a session
+//! keeps every string and function it compiles, so only what one body uses bounds the operand.
 
 use strum::FromRepr;
 #[cfg(test)]
@@ -161,13 +166,13 @@ pub enum Opcode {
     /// Delete local variable. Operand: u8 slot.
     DeleteLocal = 21,
     /// Load global in call context: pushes an external function for undefined names
-    /// instead of yielding `NameLookup`. Operands: u16 slot, u16 name_id.
+    /// instead of yielding `NameLookup`. Operands: u16 slot, u16 name.
     ///
     /// Used when compiling function calls like `foo()` where `foo` is a global.
     /// If the variable is defined, behaves identically to `LoadGlobal`.
     /// If undefined, pushes an `ExtFunction` value so execution continues to `CallFunction`,
     /// which naturally yields `FunctionCall` instead of `NameLookup`.
-    /// The name_id is encoded in the operand because global and local slot indices
+    /// The name is encoded in the operand because global and local slot indices
     /// belong to different namespaces — using the current frame's local_names would
     /// return the wrong name when called from inside a function.
     LoadGlobalCallable = 22,
@@ -297,9 +302,9 @@ pub enum Opcode {
     /// Used after building the args list to create the final args tuple
     /// for `CallFunctionEx`.
     ListToTuple = 70,
-    /// Pop mapping, pop dict, update dict with mapping. Operand: u16 func_name_id.
+    /// Pop mapping, pop dict, update dict with mapping. Operand: u16 name of the callee.
     ///
-    /// Used for `**kwargs` unpacking. The func_name_id is used for error messages
+    /// Used for `**kwargs` unpacking. The callee name is used for error messages
     /// when the mapping contains non-string keys.
     DictMerge = 71,
 
@@ -329,14 +334,14 @@ pub enum Opcode {
     BinarySubscr = 75,
     /// a[b] = c: pop value, pop index, pop obj.
     StoreSubscr = 76,
-    /// Pop obj, push obj.attr. Operand: u16 name_id.
+    /// Pop obj, push obj.attr. Operand: u16 name.
     LoadAttr = 77,
-    /// Pop module, push module.attr for `from ... import`. Operand: u16 name_id.
+    /// Pop module, push module.attr for `from ... import`. Operand: u16 name.
     ///
     /// Missing attributes raise `ImportError` using the frame's `import_from_module`:
     /// host-provided values need not be `Module`s.
     LoadAttrImport = 78,
-    /// Pop value, pop obj, set obj.attr. Operand: u16 name_id.
+    /// Pop value, pop obj, set obj.attr. Operand: u16 name.
     StoreAttr = 79,
 
     // === Function Calls ===
@@ -363,13 +368,13 @@ pub enum Opcode {
     /// After the two count bytes, there are kw_count little-endian u16 values,
     /// each being a StringId index for the corresponding keyword argument name.
     CallFunctionKw = 83,
-    /// Call attribute on object. Operands: u16 name_id, u8 arg_count.
+    /// Call attribute on object. Operands: u16 name, u8 arg_count.
     ///
     /// New code emits this only for calls without arguments (`obj.method()`), where the
     /// lookup order cannot be observed; dumps before version 19 use it for positional calls too.
     CallAttr = 84,
     /// Legacy call from dumps before version 19; new code emits `CallPreparedAttr`.
-    /// Operands: u16 name_id, u8 pos_count, u8 kw_count, then kw_count u16 name indices.
+    /// Operands: u16 name, u8 pos_count, u8 kw_count, then kw_count u16 name indices.
     ///
     /// Looks the attribute up after the arguments have run.
     /// Stack: [obj, pos_args..., kw_values...]
@@ -389,7 +394,7 @@ pub enum Opcode {
     /// Used for calls with `*args` and/or `**kwargs` unpacking.
     CallFunctionExtended = 86,
     /// Legacy call from dumps before version 19; new code emits `CallPreparedAttrExtended`.
-    /// Looks the attribute up after the arguments have run. Operands: u16 name_id, u8 flags.
+    /// Looks the attribute up after the arguments have run. Operands: u16 name, u8 flags.
     ///
     /// Flags:
     /// - bit 0: has kwargs dict on stack
@@ -421,9 +426,9 @@ pub enum Opcode {
     ForIter = 94,
 
     // === Function Definition ===
-    /// Create function object. Operand: u16 func_id.
+    /// Create function object. Operand: u16 function.
     MakeFunction = 95,
-    /// Create closure. Operands: u16 func_id, u8 cell_count.
+    /// Create closure. Operands: u16 function, u8 cell_count.
     MakeClosure = 96,
 
     // === Exception Handling ===
@@ -548,7 +553,7 @@ pub enum Opcode {
     /// comprehension's nesting depth (almost always tiny).
     LiftToTop = 115,
     /// Raise `UnboundLocalError: cannot access local variable 'NAME' where
-    /// it is not associated with a value`. Operand: u16 name_id.
+    /// it is not associated with a value`. Operand: u16 name.
     ///
     /// Emitted by the comprehension compiler at sites where static analysis
     /// proves a comp-target read happens before the corresponding `for`
@@ -591,8 +596,8 @@ pub enum Opcode {
     /// Push a name resolved at runtime through the frame's namespace: locals
     /// dict → globals (slot array or dict) → builtins → module dunders and
     /// host lookup (slot globals only) → `NameError`. Operands: u16 slot,
-    /// u16 name_id, u8 flags (`NAME_*`). The slot is the session global slot
-    /// for `name_id`, so with slot globals the tail is exactly `LoadGlobal` /
+    /// u16 name, u8 flags (`NAME_*`). The slot is the session global slot
+    /// for that name, so with slot globals the tail is exactly `LoadGlobal` /
     /// `LoadGlobalCallable`; unused with dict globals.
     LoadName = 122,
     /// Pop and bind a name through the frame's namespace. Operands as `LoadName`.
@@ -649,7 +654,7 @@ pub enum Opcode {
     CallPreparedAttr = 138,
     /// Calls with an args tuple and optional kwargs. MethodDictMerge uses the original receiver above the target.
     CallPreparedAttrExtended = 139,
-    /// Push an unresolved import without running it. Operand: u16 resolver function ID.
+    /// Push an unresolved import without running it. Operand: u16 function of the resolver.
     LoadLazyImport = 140,
 
     // === Opcodes of the uael/monty fork ===
@@ -893,13 +898,13 @@ pub enum Operand<'a> {
     U16U8(u16, u8),
     /// Two u16 little-endian (e.g. `LoadGlobalCallable`).
     U16U16(u16, u16),
-    /// Two u16 little-endian then a u8 (the `*Name` opcodes: slot, name_id, flags).
+    /// Two u16 little-endian then a u8 (the `*Name` opcodes: slot, name, flags).
     U16U16U8(u16, u16, u8),
     /// u16 then two u8s (e.g. `MakeClosure`).
     U16U8U8(u16, u8, u8),
-    /// `CallFunctionKw` shape: pos_count (u8), kw_count (u8), kw_count * name_id (u16 each).
+    /// `CallFunctionKw` shape: pos_count (u8), kw_count (u8), kw_count * name (u16 each).
     CallKw { pos_count: u8, kwname_ids: &'a [u16] },
-    /// `CallAttrKw` shape: attr_name_id (u16), pos_count (u8), kw_count (u8), kw_count * name_id (u16 each).
+    /// `CallAttrKw` shape: attr_name_id (u16), pos_count (u8), kw_count (u8), kw_count * name (u16 each).
     CallAttrKw {
         attr_name_id: u16,
         pos_count: u8,
@@ -1128,12 +1133,12 @@ impl Opcode {
             (DeleteGlobal | DeleteCell, Operand::U16(_)) => 0,
             (LoadAttr | LoadAttrImport, Operand::U16(_)) => 0,
             (StoreAttr, Operand::U16(_)) => -2,
-            // `DictMerge` takes a u16 operand carrying the func_name_id for
+            // `DictMerge` takes a u16 operand carrying the callee name for
             // the duplicate-key TypeError message. `MethodDictMerge` shares
             // the stack effect and additionally peeks the receiver under
             // the popped operands to qualify the error wording.
             (DictMerge | MethodDictMerge, Operand::U16(_)) => -1,
-            // `RaiseUnboundLocal(name_id)` always raises — fall-through is dead
+            // `RaiseUnboundLocal(name)` always raises — fall-through is dead
             // code, but the tracker absorbs the bytes with effect 0 before the
             // following region starts.
             (RaiseUnboundLocal, Operand::U16(_)) => 0,

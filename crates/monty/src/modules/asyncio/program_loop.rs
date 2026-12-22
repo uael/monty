@@ -33,7 +33,7 @@ pub(super) fn set(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let running = args.get_one_arg("_set_running_loop", vm.heap)?;
     let id = match running {
         Value::None => None,
-        Value::Ref(id) => Some(id),
+        Value::Ref(_) => running.into_ref_id(),
         other => {
             let name = other.py_type_name(vm).into_owned();
             other.drop_with(vm);

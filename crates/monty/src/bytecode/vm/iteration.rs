@@ -3,11 +3,7 @@
 use super::{CallFrame, CallResult, VM};
 use crate::{
     args::{ArgValues, Signature},
-    bytecode::{
-        Code, CodeBuilder, Opcode,
-        code::HandlerKind,
-        compiler::{CompileError, check_function_count_u16},
-    },
+    bytecode::{Code, CodeBuilder, Opcode, code::HandlerKind, compiler::CompileError},
     exception_private::{RunError, RunResult},
     expressions::Identifier,
     frozen::{FrozenFunction, FrozenFunctions},
@@ -97,9 +93,7 @@ impl VM<'_> {
 
 /// Creates the shared frozen function. Dependencies are constants rather than locals, so inserting
 /// it underneath an installed callee never moves the callee's locals or any pending constructor result.
-pub(crate) fn compile_iteration_catcher(interns: &mut CompileInterns<'_>) -> RunResult<FunctionId> {
-    let index = check_function_count_u16(interns.functions_len(), CodeRange::default())
-        .map_err(|err| err.into_run_error(""))?;
+pub(crate) fn compile_iteration_catcher(interns: &mut CompileInterns<'_>) -> FunctionId {
     let name = Identifier::new(interns.intern("__monty_for_iter"), CodeRange::default());
     interns.push_function(Function::new(
         name,
@@ -112,8 +106,7 @@ pub(crate) fn compile_iteration_catcher(interns: &mut CompileInterns<'_>) -> Run
         0,
         false,
         catcher_code().expect("fixed iteration catcher bytecode fits"),
-    ));
-    Ok(FunctionId::from_index(index))
+    ))
 }
 
 /// Offset zero is both the protected call site and the successful return continuation. The item

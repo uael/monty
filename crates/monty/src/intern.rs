@@ -3789,10 +3789,9 @@ impl LongIntId {
 pub struct FunctionId(u32);
 
 impl FunctionId {
-    /// Creates a FunctionId from a raw index value.
-    ///
-    /// Used by the bytecode VM to reconstruct FunctionIds from operands stored
-    /// in bytecode. The caller is responsible for ensuring the index is valid.
+    /// Creates a FunctionId from the operand of a body with no function table, which only a dump
+    /// older than that table holds. A session compiles more functions than a `u16` counts, so an
+    /// ID never comes from a count of them: see `CompileInterns::next_function_id`.
     #[inline]
     pub fn from_index(index: u16) -> Self {
         Self(u32::from(index))

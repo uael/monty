@@ -230,7 +230,7 @@ impl<'i> CompileInterns<'i> {
 
     /// Appends a compiled function under its final session ID.
     pub(crate) fn push_function(&mut self, function: Function) -> FunctionId {
-        let id = FunctionId(self.functions_len().try_into().expect("FunctionId overflow"));
+        let id = self.next_function_id();
         if let Some(pending) = &mut self.pending {
             pending.functions.push(function);
         } else {
@@ -240,7 +240,12 @@ impl<'i> CompileInterns<'i> {
         id
     }
 
-    /// Returns the next function ID, including unpublished functions.
+    /// The ID the next compiled function takes, including unpublished functions.
+    pub(crate) fn next_function_id(&self) -> FunctionId {
+        FunctionId(self.functions_len().try_into().expect("FunctionId overflow"))
+    }
+
+    /// Returns the number of functions, including unpublished functions.
     pub(crate) fn functions_len(&self) -> usize {
         self.base.functions.len() + self.pending.as_ref().map_or(0, |pending| pending.functions.len())
     }
