@@ -1182,3 +1182,96 @@ c = C()
         "('inner', 'outer.<locals>.inner', None, '__main__', 'meth', 'C.meth')"
     );
 }
+
+/// A whole read of a `map` or `filter` object, whose callback calls the host, fills a list in a
+/// frozen frame, so each call suspends the run: unpacking, set and list displays, `sorted`, `sum`,
+/// `any`, `all`, a `filter` over a `map`, and an assignment that unpacks.
+#[test]
+fn external_function_in_map_and_filter_read_whole_suspends() {
+    let mut got = Vec::new();
+    for code in [
+        "[*filter(None, map(ext_fn, [1, 2]))]",
+        "[*map(ext_fn, [1, 2])]",
+        "sorted({*filter(ext_fn, [2, 1])})",
+        "sorted(map(ext_fn, [2, 1]))",
+        "sum(map(ext_fn, [1, 2]))",
+        "any(map(ext_fn, [0, 1]))",
+        "all(filter(None, map(ext_fn, [1])))",
+        "a, b = map(ext_fn, [1, 2])\n(a, b)",
+        "''.join(map(str, map(ext_fn, [1, 2])))",
+    ] {
+        let runner = MontyRun::new(
+            code.to_owned(),
+            "test.py",
+            vec!["ext_fn".to_owned()],
+            CompileOptions::default(),
+        )
+        .unwrap();
+        let mut progress = runner
+            .start(
+                vec![MontyObject::function("ext_fn".to_owned(), None)],
+                ResourceTracker::default(),
+                PrintWriter::Disabled,
+            )
+            .unwrap();
+        let mut calls = 0;
+        while let RunProgress::FunctionCall(call) = progress {
+            calls += 1;
+            let arg: i64 = call.args.args().next().unwrap().try_into().unwrap();
+            progress = call.resume(MontyObject::int(arg), PrintWriter::Disabled).unwrap();
+        }
+        let value = progress.into_complete().expect("expected Complete");
+        got.push(format!("{code} -> {calls} calls, {}", value.py_repr()));
+    }
+    assert_snapshot!(got.join("\n"), @"
+    [*filter(None, map(ext_fn, [1, 2]))] -> 2 calls, [1, 2]
+    [*map(ext_fn, [1, 2])] -> 2 calls, [1, 2]
+    sorted({*filter(ext_fn, [2, 1])}) -> 2 calls, [1, 2]
+    sorted(map(ext_fn, [2, 1])) -> 2 calls, [1, 2]
+    sum(map(ext_fn, [1, 2])) -> 2 calls, 3
+    any(map(ext_fn, [0, 1])) -> 2 calls, True
+    all(filter(None, map(ext_fn, [1]))) -> 1 calls, True
+    a, b = map(ext_fn, [1, 2])
+    (a, b) -> 2 calls, (1, 2)
+    ''.join(map(str, map(ext_fn, [1, 2]))) -> 2 calls, '12'
+    ");
+}
+
+/// `gather` on a loop of the program asks it for a task of each awaitable, an instance of a class
+/// that inherits `str` and defines `__await__` among them, as of any other class.
+#[test]
+fn gather_on_a_program_loop_takes_an_awaitable_string() {
+    let code = r"
+import asyncio
+class Act(str):
+    def __await__(self):
+        got = yield self
+        return got
+class Plain:
+    def __await__(self):
+        got = yield self
+        return got
+class Future:
+    _asyncio_future_blocking = False
+    def add_done_callback(self, fn):
+        pass
+class Loop:
+    def __init__(self):
+        self.tasks = []
+    def create_task(self, awaitable):
+        self.tasks.append(type(awaitable).__name__)
+        return Future()
+    def create_future(self):
+        return Future()
+async def step():
+    pass
+loop = Loop()
+asyncio._set_running_loop(loop)
+gathered = asyncio.gather(step(), Plain(), Act('four'))
+asyncio._set_running_loop(None)
+loop.tasks
+";
+    let mut ex = MontyRun::new(code.to_owned(), "test.py", vec![], CompileOptions::default()).unwrap();
+    let result = ex.run_no_limits(vec![]).unwrap();
+    assert_eq!(result.py_repr(), "['coroutine', 'Plain', 'Act']");
+}

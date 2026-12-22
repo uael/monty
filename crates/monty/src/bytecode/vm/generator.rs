@@ -574,13 +574,21 @@ impl VM<'_> {
         matches!(self.heap.get(id), HeapData::Generator(generator) if !generator.is_coroutine() && !generator.is_over())
     }
 
-    /// Reads the generator at `slot` of the stack whole before the instruction about to run reads it.
+    /// Whether reading `value` may run Python that calls the host: an unfinished generator, or a
+    /// `map` or `filter` object, whose callback or source runs on each step.
+    pub(crate) fn reads_in_frame(&self, value: &Value) -> bool {
+        let Value::Ref(id) = *value else { return false };
+        matches!(self.heap.get(id), HeapData::MapFilter(_)) || self.is_unfinished_generator(value)
+    }
+
+    /// Reads the iterator at `slot` of the stack whole before the instruction about to run reads it.
     ///
-    /// A new list takes the generator's place, a frozen frame fills it on the VM's own loop, so a
-    /// call to the host in the generator's body suspends the run, and the instruction runs again, on
-    /// the list. Returns `false`, and changes nothing, when no unfinished generator stands at the slot.
+    /// A new list takes the iterator's place, a frozen frame fills it on the VM's own loop, so a
+    /// call to the host in a generator's body or in a callback of `map` or `filter` suspends the run,
+    /// and the instruction runs again, on the list. Returns `false`, and changes nothing, when no
+    /// such iterator stands at the slot; see [`Self::reads_in_frame`].
     pub(super) fn fill_generator(&mut self, slot: usize) -> RunResult<bool> {
-        if !self.is_unfinished_generator(&self.stack[slot]) {
+        if !self.reads_in_frame(&self.stack[slot]) {
             return Ok(false);
         }
         let list = List::empty(self.heap);

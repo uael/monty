@@ -17,7 +17,7 @@ use crate::{
 /// A generator is read in [`ANY_ALL_SOURCE`](super::any::ANY_ALL_SOURCE).
 pub fn builtin_all(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     let iterable = args.get_one_arg("all", vm.heap)?;
-    if vm.is_unfinished_generator(&iterable) {
+    if vm.reads_in_frame(&iterable) {
         return vm.call_frozen_exact(FrozenFunction::AnyAll, [iterable, Value::Bool(true)]);
     }
     defer_drop!(iterable, vm);

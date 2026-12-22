@@ -16,7 +16,7 @@ use crate::{
     heap::{DropWithContext, HeapData, HeapId},
     intern::StaticStrings,
     modules::{ModuleFunctions, asyncio::AsyncioFunctions},
-    types::{EventLoop, List, Partial, PyTrait, instance::class_defines},
+    types::{EventLoop, List, Partial, PyTrait, TypeRef, instance::class_defines},
     value::Value,
 };
 
@@ -72,14 +72,12 @@ fn method(target: &Value, name: StaticStrings, args: ArgValues, vm: &mut VM<'_>)
     vm.call_attr(target, name, args)?.require_synchronous(vm)
 }
 
-/// The class of an instance of the program, or `None` for any other value.
+/// The class of an instance of the program, a string whose class inherits `str` among them, or
+/// `None` for any other value.
 fn class_of(value: &Value, vm: &VM<'_>) -> Option<HeapId> {
-    match value {
-        Value::Ref(id) => match vm.heap.get(*id) {
-            HeapData::Instance(instance) => Some(instance.class()),
-            _ => None,
-        },
-        _ => None,
+    match value.py_class(vm) {
+        TypeRef::Class(id) => Some(id),
+        TypeRef::Native(_) => None,
     }
 }
 

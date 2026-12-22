@@ -31,7 +31,7 @@ def __monty_any_all(generator, all):
 /// A generator is read in [`ANY_ALL_SOURCE`].
 pub fn builtin_any(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
     let iterable = args.get_one_arg("any", vm.heap)?;
-    if vm.is_unfinished_generator(&iterable) {
+    if vm.reads_in_frame(&iterable) {
         return vm.call_frozen_exact(FrozenFunction::AnyAll, [iterable, Value::Bool(false)]);
     }
     let iter = iterable.into_py_iter(vm)?.require_synchronous(vm)?;
