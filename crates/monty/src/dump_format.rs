@@ -29,8 +29,9 @@
 //! requires compatibility in both directions. `#[serde(deny_unknown_fields)]`
 //! must never be added to a dumped type.
 
-use std::{convert::Infallible, error::Error, fmt, mem::size_of};
+use std::{convert::Infallible, error::Error, fmt, io, mem::size_of};
 
+use minicbor::encode::{self, Write, write::Writer};
 use minicbor_serde::{
     Deserializer, Serializer,
     error::{DecodeError, EncodeError},
@@ -123,6 +124,40 @@ pub fn dump(
     module_stubs: &[ModuleStub],
     state: SessionRef<'_>,
 ) -> Result<Vec<u8>, DumpEncodeError> {
+    let mut bytes = Vec::with_capacity(HEADER_LEN + MIN_PAYLOAD_CAPACITY);
+    encoded(&mut bytes, script_name, type_check, module_stubs, state).map_err(DumpEncodeError)?;
+    Ok(bytes)
+}
+
+/// Writes the same bytes as [`dump`] to `to` as they are encoded, so a host
+/// that stores a large session holds no second copy of it in memory.
+///
+/// Each value goes to `to` in its own small writes: give it a buffered writer.
+///
+/// # Errors
+/// Returns the error of `to`, with its kind, or an error of kind `Other` when a
+/// `Serialize` impl refuses a value. Bytes written before the error stay written.
+pub fn dump_to(
+    to: impl io::Write,
+    script_name: &str,
+    type_check: Option<&TypeCheckState>,
+    module_stubs: &[ModuleStub],
+    state: SessionRef<'_>,
+) -> io::Result<()> {
+    encoded(Writer::new(to), script_name, type_check, module_stubs, state).map_err(|err| {
+        let kind = err.as_write().map_or(io::ErrorKind::Other, io::Error::kind);
+        io::Error::new(kind, err.to_string())
+    })
+}
+
+/// The header, then the payload of [`Dump`], written to `to` in place.
+fn encoded<W: Write<Error: Error + 'static>>(
+    mut to: W,
+    script_name: &str,
+    type_check: Option<&TypeCheckState>,
+    module_stubs: &[ModuleStub],
+    state: SessionRef<'_>,
+) -> Result<(), EncodeError<W::Error>> {
     /// Borrowed mirror of [`Dump`]; serde encodes it identically.
     #[derive(Serialize)]
     struct DumpRef<'a> {
@@ -132,19 +167,15 @@ pub fn dump(
         state: SessionRef<'a>,
     }
 
-    let mut bytes = Vec::with_capacity(HEADER_LEN + MIN_PAYLOAD_CAPACITY);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&DUMP_VERSION.to_le_bytes());
-    // the payload is written after the header in place: no second buffer to copy it into
+    to.write_all(MAGIC).map_err(encode::Error::write)?;
+    to.write_all(&DUMP_VERSION.to_le_bytes()).map_err(encode::Error::write)?;
     let dump = DumpRef {
         script_name,
         type_check,
         module_stubs,
         state,
     };
-    dump.serialize(&mut Serializer::new(&mut bytes))
-        .map_err(DumpEncodeError)?;
-    Ok(bytes)
+    dump.serialize(&mut Serializer::new(to))
 }
 
 /// A complete REPL session snapshot: the interpreter state plus the

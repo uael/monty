@@ -71,7 +71,7 @@ pub fn builtin_module_names() -> Vec<&'static str> {
 pub use crate::{
     dump_format::{
         DUMP_VERSION, Dump, DumpDecodeError, DumpEncodeError, DumpError, MIN_SUPPORTED_DUMP_VERSION, Session,
-        SessionRef, dump, dump_version_loads,
+        SessionRef, dump, dump_to, dump_version_loads,
     },
     parse::type_check_nesting_exception,
     repl::{

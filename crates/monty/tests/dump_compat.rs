@@ -6,11 +6,12 @@
 //! `DUMP_VERSION`, and a synthetic old/new type pair round-tripped through the
 //! codec itself.
 
-use std::{env, fs, path::PathBuf, thread, time::Duration};
+use std::{env, fs, io, path::PathBuf, thread, time::Duration};
 
 use insta::assert_snapshot;
 use monty::{
-    DUMP_VERSION, Dump, DumpError, MontyRepl, MontyRun, ReplProgress, Session, SessionRef, dump, dump_version_loads,
+    DUMP_VERSION, Dump, DumpError, MontyRepl, MontyRun, ReplProgress, Session, SessionRef, dump, dump_to,
+    dump_version_loads,
 };
 use monty_types::{
     CompileOptions, ExecutionClock, MontyObject, MontyType, NameLookupResult, PrintWriter, ResourceTracker,
@@ -319,6 +320,43 @@ fn fixture_dump_loads_and_resumes() {
         )
     });
     check_fixture(&bytes);
+}
+
+/// `dump_to` writes the bytes of `dump` for the richest state the tests hold, and a
+/// writer that fails stops it with the error of that writer.
+#[test]
+fn dump_to_writes_the_bytes_of_dump() {
+    /// Takes `room` bytes, then refuses each write as a full disk would.
+    struct Full {
+        room: usize,
+    }
+    impl io::Write for Full {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            let taken = buf.len().min(self.room);
+            self.room -= taken;
+            Ok(taken)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let loaded = Dump::load(&fs::read(fixture_path()).unwrap()).unwrap();
+    let Session::Suspended(progress) = loaded.state else {
+        panic!("fixture was dumped suspended on a host call");
+    };
+    let state = SessionRef::Suspended(&progress);
+    let whole = dump("fixture.py", None, &[], state).unwrap();
+    let mut streamed = Vec::new();
+    dump_to(&mut streamed, "fixture.py", None, &[], SessionRef::Suspended(&progress)).unwrap();
+    assert_eq!(streamed, whole);
+
+    let full = Full { room: whole.len() / 2 };
+    let err = dump_to(full, "fixture.py", None, &[], SessionRef::Suspended(&progress)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
 }
 
 fn check_fixture(bytes: &[u8]) {

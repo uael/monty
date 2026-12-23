@@ -2375,6 +2375,7 @@ dependencies = [
  "jiter",
  "libm",
  "memchr",
+ "minicbor",
  "minicbor-serde",
  "monty-macros",
  "monty-types",
